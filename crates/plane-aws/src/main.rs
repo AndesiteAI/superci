@@ -125,13 +125,13 @@ impl Dynamo<'_> {
         }
         Ok(None)
     }
-    /// The same, read again in the key's own partition when not found while records may still be moved: one moved
-    /// between the two reads is there.
+    /// The same, then the key's own partition read again while records may still be moved: a record moved between
+    /// the two reads is there, and is newer than one still in an older partition.
     async fn get_old_or_moved(&self, key: &str) -> io::Result<Option<String>> {
-        if let Some((_, v)) = self.get_old(key).await? { return Ok(Some(v)) }
-        if self.old(key).await?.is_empty() { return Ok(None) }
+        let old = self.get_old(key).await?.map(|(_, v)| v);
+        if self.old(key).await?.is_empty() { return Ok(old) }
         let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
-        Ok(v["Item"]["v"]["S"].as_str().map(str::to_string))
+        Ok(v["Item"]["v"]["S"].as_str().map(str::to_string).or(old))
     }
     async fn query(&self, partition: &str, prefix: &str, last: Option<usize>) -> io::Result<Vec<(String, String)>> {
         let (mut out, mut start) = (vec![], Value::Null);
