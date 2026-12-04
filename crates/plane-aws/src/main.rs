@@ -73,8 +73,9 @@ fn part(key: &str) -> String {
     format!("job.{}", key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) % JOB_SHARDS)
 }
 
-/// Where the layout is said to be this one: `kinds` once nothing is left in `s`, `kinds shards` once nothing is left
-/// in `job` either (an earlier SuperCI takes anything but `kinds` for records in `s`, which costs it only reads).
+/// Where the layout is said to be this one: `kinds` (by 0.19.0 to 0.21.0) once nothing is left in `s`, `kinds shards`
+/// once nothing is left in `job` either (an earlier SuperCI takes anything but `kinds` for records in `s`, which costs
+/// it only reads).
 const LAYOUT: &str = "layout";
 
 impl Dynamo<'_> {
@@ -228,24 +229,34 @@ impl Store for Dynamo<'_> {
         Ok(out)
     }
     /// Moves what is left in the old partitions into each record's own (not over one written there since, its end
-    /// kept), `s` first, then says the layout is this one.
+    /// kept), then says the layout is this one. The newer partition first, as it is read first: a key in both keeps
+    /// its newer record.
     async fn migrate(&self, budget: usize) -> io::Result<bool> {
-        let Some(&p) = self.old("job:").await?.last() else { return Ok(true) };
-        let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": p } }, "Limit": budget.max(1), "ConsistentRead": true })).await?;
-        let items = v["Items"].as_array().cloned().unwrap_or_default();
-        for item in &items {
-            let (Some(k), Some(val)) = (item["k"]["S"].as_str(), item["v"]["S"].as_str()) else { continue };
-            let mut moved = self.item(k, val.to_string(), None);
-            if let Some(x) = item.get("x") { moved["x"] = x.clone() }
-            self.put_when(json!({ "TableName": self.table, "Item": moved, "ConditionExpression": "attribute_not_exists(k)" })).await?;
-            self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, k) })).await?;
+        let old = self.old("job:").await?;
+        if old.is_empty() {
+            // (A SuperCI rolled back to writes jobs in `job` again, and says `kinds` only at its next sweep: updated
+            // again before that, those jobs are found here and read there again.)
+            let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": "job" } }, "Limit": 1 })).await?;
+            if v["Items"].as_array().is_none_or(|i| i.is_empty()) { return Ok(true) }
+            self.put(LAYOUT, "kinds".into()).await?;
+            self.old.set(Some((false, true)));
+            return Ok(false)
         }
-        if !items.is_empty() || !v["LastEvaluatedKey"].is_null() { return Ok(false) }
-        // (While records are in `s`, jobs are in `job` too: `s` emptied, jobs are moved next.)
-        let done = p == "job";
-        self.put(LAYOUT, if done { "kinds shards" } else { "kinds" }.into()).await?;
-        self.old.set(Some((false, !done)));
-        Ok(done)
+        for p in old {
+            let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": p } }, "Limit": budget.max(1), "ConsistentRead": true })).await?;
+            let items = v["Items"].as_array().cloned().unwrap_or_default();
+            for item in &items {
+                let (Some(k), Some(val)) = (item["k"]["S"].as_str(), item["v"]["S"].as_str()) else { continue };
+                let mut moved = self.item(k, val.to_string(), None);
+                if let Some(x) = item.get("x") { moved["x"] = x.clone() }
+                self.put_when(json!({ "TableName": self.table, "Item": moved, "ConditionExpression": "attribute_not_exists(k)" })).await?;
+                self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, k) })).await?;
+            }
+            if !items.is_empty() || !v["LastEvaluatedKey"].is_null() { return Ok(false) }
+        }
+        self.put(LAYOUT, "kinds shards".into()).await?;
+        self.old.set(Some((false, false)));
+        Ok(true)
     }
 }
 
@@ -714,6 +725,32 @@ mod tests {
         assert_eq!(fake.items.borrow()[&(part("job:1"), "job:1".to_string())]["x"]["N"], "1790000000");
         assert_eq!(block_on(store(&fake).get("job:2")).unwrap().as_deref(), Some("dos"));
         assert_eq!(fake.items.borrow()[&("layout".to_string(), "layout".to_string())]["v"]["S"], "kinds shards");
+    }
+
+    #[test]
+    fn a_job_in_both_old_partitions_keeps_its_newer_record_when_moved() {
+        let fake = FakeDynamo::default();
+        let at = |p: &str, k: &str, v: &str| ((p.to_string(), k.to_string()), json!({ "p": { "S": p }, "k": { "S": k }, "v": { "S": v } }));
+        fake.items.borrow_mut().extend([at("s", "job:1", "one"), at("job", "job:1", "two"), at("s", "job:2", "only in s")]);
+        assert_eq!(block_on(store(&fake).get("job:1")).unwrap().as_deref(), Some("two"));
+        while !block_on(store(&fake).migrate(1)).unwrap() {}
+        assert_eq!(block_on(store(&fake).get("job:1")).unwrap().as_deref(), Some("two"), "read as before it was moved");
+        assert_eq!(block_on(store(&fake).get("job:2")).unwrap().as_deref(), Some("only in s"));
+        assert!(!fake.items.borrow().keys().any(|(p, _)| p == "s" || p == "job"), "nothing left in either");
+    }
+
+    #[test]
+    fn jobs_an_earlier_version_wrote_after_the_move_are_found_at_the_next_sweep() {
+        let fake = FakeDynamo::default();
+        fake.items.borrow_mut().insert(("layout".into(), "layout".into()), json!({ "p": { "S": "layout" }, "k": { "S": "layout" }, "v": { "S": "kinds shards" } }));
+        assert!(block_on(store(&fake).migrate(5)).unwrap(), "nothing in `job`: done");
+        // (Rolled back, a job written in `job`; updated again before that version's sweep said `kinds`.)
+        fake.items.borrow_mut().insert(("job".into(), "job:7".into()), json!({ "p": { "S": "job" }, "k": { "S": "job:7" }, "v": { "S": "seven" } }));
+        assert_eq!(block_on(store(&fake).get("job:7")).unwrap(), None);
+        assert!(!block_on(store(&fake).migrate(5)).unwrap());
+        assert_eq!(block_on(store(&fake).get("job:7")).unwrap().as_deref(), Some("seven"), "read there again");
+        while !block_on(store(&fake).migrate(5)).unwrap() {}
+        assert!(fake.items.borrow().contains_key(&(part("job:7"), "job:7".to_string())));
     }
 
     /// What every store's caller does with the old layout and the new, as one scenario: each step's own error kept,
