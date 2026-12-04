@@ -3,6 +3,7 @@
 What changed in each version of SuperCI. The dashboard shows the entries your control plane does not have yet.
 
 ## 0.21.1
+- An AWS control plane spreads its jobs over sixteen partitions of its table. All were in one, which DynamoDB serves at most 3,000 reads a second: every webhook and sweep reads each live job, so with many short jobs at once (a pull request's checks across a stack of them) reads were throttled and jobs waited. Jobs already kept are read where they are and moved a few hundred at each sweep. A control plane rolled back to an earlier version does not see the jobs kept in the new partitions until it is updated again.
 - A control plane keeps the settings a newer SuperCI wrote that it does not know, as they are, whenever it writes the settings: during an update, or after one is rolled back, nothing a newer version keeps is lost. It dropped them.
 - A Modal job with a GPU is priced at Modal's prices as they are now: T4 $0.54 an hour (was $0.59), L4 $0.74, A10 $0.99, L40S $1.99, A100 $2.19, H100 $4.29, H200 $4.99, B200 $7.49. What a job cost and the dashboard's spend said the old ones.
 
