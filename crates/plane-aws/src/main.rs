@@ -125,6 +125,14 @@ impl Dynamo<'_> {
         }
         Ok(None)
     }
+    /// The same, read again in the key's own partition when not found while records may still be moved: one moved
+    /// between the two reads is there.
+    async fn get_old_or_moved(&self, key: &str) -> io::Result<Option<String>> {
+        if let Some((_, v)) = self.get_old(key).await? { return Ok(Some(v)) }
+        if self.old(key).await?.is_empty() { return Ok(None) }
+        let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
+        Ok(v["Item"]["v"]["S"].as_str().map(str::to_string))
+    }
     async fn query(&self, partition: &str, prefix: &str, last: Option<usize>) -> io::Result<Vec<(String, String)>> {
         let (mut out, mut start) = (vec![], Value::Null);
         loop {
@@ -151,7 +159,7 @@ impl Dynamo<'_> {
 impl Store for Dynamo<'_> {
     async fn get(&self, key: &str) -> io::Result<Option<String>> {
         let v = self.call("GetItem", json!({ "TableName": self.table, "Key": self.key(key), "ConsistentRead": true })).await?;
-        match v["Item"]["v"]["S"].as_str() { Some(s) => Ok(Some(s.to_string())), None => Ok(self.get_old(key).await?.map(|(_, v)| v)) }
+        match v["Item"]["v"]["S"].as_str() { Some(s) => Ok(Some(s.to_string())), None => self.get_old_or_moved(key).await }
     }
     async fn put(&self, key: &str, value: String) -> io::Result<()> {
         self.call("PutItem", json!({ "TableName": self.table, "Item": self.item(key, value, None) })).await.map(|_| ())
@@ -167,15 +175,14 @@ impl Store for Dynamo<'_> {
         for p in self.old(key).await? { self.call("DeleteItem", json!({ "TableName": self.table, "Key": self.old_key(p, key) })).await?; }
         Ok(())
     }
-    /// A job's records are read from every shard, in the key's order as one partition gives them.
+    /// A job's records are read from every shard, in the key's order as one partition gives them. The old partitions
+    /// are read first, the older first, so a record moved meanwhile is found where it went, and the newer copy wins.
     async fn list(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
-        let mut out = vec![];
+        let mut out = std::collections::BTreeMap::new();
+        for p in self.old(prefix).await?.into_iter().rev() { out.extend(self.query(p, prefix, None).await?) }
         let parts = if sharded(prefix) { (0..JOB_SHARDS).map(|s| format!("job.{s}")).collect() } else { vec![part(prefix)] };
         for p in parts { out.extend(self.query(&p, prefix, None).await?) }
-        let mut have: std::collections::HashSet<String> = out.iter().map(|(k, _)| k.clone()).collect();
-        for p in self.old(prefix).await? { out.extend(self.query(p, prefix, None).await?.into_iter().filter(|(k, _)| have.insert(k.clone()))) }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(out)
+        Ok(out.into_iter().collect())
     }
     async fn put_until(&self, key: &str, value: String, until_ms: u64) -> io::Result<()> {
         self.call("PutItem", json!({ "TableName": self.table, "Item": self.item(key, value, Some(until_ms)) })).await.map(|_| ())
@@ -225,7 +232,7 @@ impl Store for Dynamo<'_> {
             left.extend(want.iter().filter_map(|k| k["k"]["S"].as_str().map(str::to_string)));
         }
         let mut out = Vec::with_capacity(keys.len());
-        for k in keys { out.push(match found.get(k) { Some(v) => Some(v.clone()), None if left.contains(k) => self.get(k).await?, None => self.get_old(k).await?.map(|(_, v)| v) }) }
+        for k in keys { out.push(match found.get(k) { Some(v) => Some(v.clone()), None if left.contains(k) => self.get(k).await?, None => self.get_old_or_moved(k).await? }) }
         Ok(out)
     }
     /// Moves what is left in the old partitions into each record's own (not over one written there since, its end
@@ -236,7 +243,7 @@ impl Store for Dynamo<'_> {
         if old.is_empty() {
             // (A SuperCI rolled back to writes jobs in `job` again, and says `kinds` only at its next sweep: updated
             // again before that, those jobs are found here and read there again.)
-            let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": "job" } }, "Limit": 1 })).await?;
+            let v = self.call("Query", json!({ "TableName": self.table, "KeyConditionExpression": "p = :p", "ExpressionAttributeValues": { ":p": { "S": "job" } }, "Limit": 1, "ConsistentRead": true })).await?;
             if v["Items"].as_array().is_none_or(|i| i.is_empty()) { return Ok(true) }
             self.put(LAYOUT, "kinds".into()).await?;
             self.old.set(Some((false, true)));
@@ -560,6 +567,8 @@ mod tests {
                     let after = b["ExclusiveStartKey"]["k"]["S"].as_str().map(str::to_string);
                     let forward = b["ScanIndexForward"] != false;
                     let start = after.map(|a| hits.iter().position(|i| i["k"]["S"].as_str() == Some(a.as_str())).map(|x| x + 1).unwrap_or(0)).unwrap_or(0);
+                    // (An eventually consistent read may not see a recent write yet: here it never does.)
+                    if b["ConsistentRead"] != true { return ok(json!({ "Items": [] })) }
                     if self.empty_page_once.replace(false) { return ok(json!({ "Items": [], "LastEvaluatedKey": { "p": { "S": p }, "k": { "S": "" } } })) }
                     let page = b["Limit"].as_u64().unwrap_or(2).min(2) as usize;
                     let shown: Vec<Value> = hits.iter().skip(start).take(page).cloned().collect();
