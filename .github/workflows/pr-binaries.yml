@@ -1,0 +1,156 @@
+name: PR binaries
+
+# Builds the superci CLI of one commit for macOS, Linux and Windows, as publish.yml builds it (the programs it carries
+# first, then the CLI for each system), and attaches the binaries to a pre-release on this repository tagged at that
+# commit. Publishes nothing to npm or crates.io.
+on:
+  push:
+    branches: [ag/pr1-binaries]
+
+env:
+  SOURCE_SHA: 16b2533b29cee9a7f521a4b04b2278dc9054a19c
+  TAG: pr1-16b2533
+  TITLE: "PR #1 build: AWS job shards (16b2533)"
+
+permissions:
+  contents: read
+
+jobs:
+  programs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,x86_64-pc-windows-gnu,wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-binaries-programs
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+          use-cache: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo install --locked worker-build@0.8.7
+      - run: SUPERCI_PROGRAMS_ONLY=1 ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            crates/plane-cloudflare/build
+            crates/runners-cloudflare/build
+            crates/plane-aws/build
+            crates/plane-modal/build
+            target/x86_64-unknown-linux-musl/release/superci-cache
+            target/x86_64-unknown-linux-musl/release/superci-layers
+            target/aarch64-unknown-linux-musl/release/superci-cache
+            target/aarch64-unknown-linux-musl/release/superci-layers
+            target/x86_64-pc-windows-gnu/release/superci-cache.exe
+
+  cli:
+    needs: programs
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-15, zig: false, name: superci-darwin-arm64 }
+          - { target: x86_64-apple-darwin, os: macos-15, zig: false, name: superci-darwin-x64 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, zig: true, name: superci-linux-arm64 }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, zig: true, name: superci-linux-x64 }
+          - { target: x86_64-pc-windows-gnu, os: ubuntu-latest, zig: true, name: superci-windows-x64.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-binaries-${{ matrix.target }}
+      # (After the Rust cache: what it restores of target/ would take the programs' place.)
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - uses: mlugg/setup-zig@v2
+        if: matrix.zig
+        with:
+          version: 0.16.0
+          use-cache: false
+      - uses: taiki-e/install-action@v2
+        if: matrix.zig
+        with:
+          tool: cargo-zigbuild
+      - name: The program for ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.zig }}" = true ]; then cargo zigbuild --release --target ${{ matrix.target }} -p superci; else cargo build --release --target ${{ matrix.target }} -p superci; fi
+          mkdir out && cp target/${{ matrix.target }}/release/superci${{ contains(matrix.target, 'windows') && '.exe' || '' }} out/${{ matrix.name }}
+      - name: Ask its version (where it runs)
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin'
+        run: out/${{ matrix.name }} --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: out/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    # The Windows binary, run on Windows.
+    needs: cli
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-superci-windows-x64.exe
+      - shell: bash
+        run: ./superci-windows-x64.exe --version
+
+  release:
+    needs: [cli, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          chmod +x superci-darwin-* superci-linux-*
+          sha256sum superci-* > SHA256SUMS
+          cat SHA256SUMS
+          cat > notes.md <<NOTES
+          Binaries of the superci CLI built from ${SOURCE_SHA} (branch \`ag/shard-job-partition\`, PR #1). Not a SuperCI release: for trying this change.
+
+          | System | File |
+          |---|---|
+          | macOS, Apple silicon | \`superci-darwin-arm64\` |
+          | macOS, Intel | \`superci-darwin-x64\` |
+          | Linux arm64 (static, musl) | \`superci-linux-arm64\` |
+          | Linux x64 (static, musl) | \`superci-linux-x64\` |
+          | Windows x64 | \`superci-windows-x64.exe\` |
+
+          \`SHA256SUMS\` lists each file's checksum. On macOS, a downloaded binary is quarantined: \`xattr -d com.apple.quarantine superci-darwin-arm64 && chmod +x superci-darwin-arm64\`.
+          NOTES
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber superci-* SHA256SUMS
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --prerelease --latest=false --title "$TITLE" --notes-file notes.md superci-* SHA256SUMS
+          fi
