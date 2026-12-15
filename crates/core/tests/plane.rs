@@ -817,13 +817,14 @@ fn a_machine_that_never_begins_its_job_is_tried_again_then_the_job_fails() {
 }
 
 /// GitHub as it answers with job 7 at `status` ("waiting": held for an environment's approval), and each runner of ours
-/// online and idle.
-fn github_saying<'a>(status: &'a std::cell::Cell<&'static str>) -> impl Fn(&Request, &str) -> Option<Response> + 'a {
+/// online, running a job while `busy` holds (and then refusing to be taken back, as GitHub does).
+fn github_saying<'a>(status: &'a std::cell::Cell<&'static str>, busy: &'a std::cell::Cell<bool>) -> impl Fn(&Request, &str) -> Option<Response> + 'a {
     move |r: &Request, _: &str| {
+        if r.method == "DELETE" && r.url.contains("/actions/runners/") { return Some(if busy.get() { Response::new(422, "application/json", r#"{"message":"Runner is still running a job"}"#.to_string()) } else { Response::new(204, "application/json", String::new()) }) }
         if r.method != "GET" { return None }
         if r.url == "https://api.github.com/repos/acme/app/actions/jobs/7" { return Some(Response::new(200, "application/json", serde_json::json!({ "id": 7, "status": status.get(), "runner_name": null }).to_string())) }
         let id = r.url.strip_prefix("https://api.github.com/orgs/acme/actions/runners/")?.parse::<u64>().ok()?;
-        Some(Response::new(200, "application/json", serde_json::json!({ "id": id, "status": "online", "busy": false }).to_string()))
+        Some(Response::new(200, "application/json", serde_json::json!({ "id": id, "status": "online", "busy": busy.get() }).to_string()))
     }
 }
 
@@ -831,8 +832,8 @@ const HELD_BY_GITHUB: &str = "waiting: GitHub holds this job back from every run
 
 #[test]
 fn a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_github_queues_it() {
-    let status = std::cell::Cell::new("waiting");
-    let clouds = With(FakeClouds::default(), github_saying(&status));
+    let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
+    let clouds = With(FakeClouds::default(), github_saying(&status, &busy));
     let (store, wakes, cache, own) = (Mem::default(), Wakes::default(), Cache::default(), OwnContainers::default());
     let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
     let mut config = Config::new(PLANE_ID.into());
@@ -842,9 +843,17 @@ fn a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_githu
     block_on(plane.handle(webhook("queued", None)));
     let starts = || own.0.borrow().iter().filter(|c| c.starts_with("start")).count();
     let stops = || own.0.borrow().iter().filter(|c| c.starts_with("stop")).count();
-    // Its machine is up, and GitHub holds the job for its environment's approval: no runner can take it. The machine is
-    // ended and the job waits with none, said as GitHub's hold; not failed, and not a machine that did not start.
+    // Its machine is up and GitHub holds the job for its environment's approval, but its runner took another job with
+    // its label, the event that says so still on its way: GitHub refuses to take the runner back, and the machine is
+    // kept.
+    busy.set(true);
     clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    assert_eq!((starts(), stops(), job(&store, 7)["state"].as_str(), job(&store, 7).get("held_by_github")), (1, 0, Some("launched"), None));
+    // Its runner idle: taken back, the machine ended and the job waits with none, said as GitHub's hold; not failed,
+    // and not a machine that did not start.
+    busy.set(false);
+    clock.0.set(clock.0.get() + 60_000);
     block_on(plane.alarm()).unwrap();
     let held = job(&store, 7);
     assert_eq!((starts(), stops(), held["state"].as_str(), held["held_by_github"].as_bool(), held["retries"].as_u64()), (1, 1, Some("waiting"), Some(true), Some(0)), "{held}");
@@ -866,8 +875,8 @@ fn a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_githu
 
 #[test]
 fn a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine() {
-    let status = std::cell::Cell::new("waiting");
-    let clouds = With(FakeClouds::default(), github_saying(&status));
+    let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
+    let clouds = With(FakeClouds::default(), github_saying(&status, &busy));
     let (store, wakes, cache, own) = (Mem::default(), Wakes::default(), Cache::default(), OwnContainers::default());
     let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
     let mut config = Config::new(PLANE_ID.into());
@@ -879,11 +888,12 @@ fn a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_n
     clock.0.set(clock.0.get() + 61_000);
     block_on(plane.alarm()).unwrap();
     assert_eq!(job(&store, 7)["held_by_github"].as_bool(), Some(true));
-    // Approved: GitHub sends the job's queued event again. The job is held no more, and the sweep is woken to start it
-    // (the event starts nothing itself: the sweep starts every job that waits, so two never start a machine for it).
+    // Approved: GitHub sends the job's queued event again. It wakes the sweep and writes nothing (a copy written back
+    // could undo a machine the sweep started meanwhile); the sweep asks GitHub and starts the machine.
     status.set("queued");
+    let before = job(&store, 7);
     block_on(plane.handle(webhook("queued", None)));
-    assert_eq!((starts(), job(&store, 7)["state"].as_str(), job(&store, 7).get("held_by_github"), wakes.0.borrow().last()), (1, Some("waiting"), None, Some(&1_000)));
+    assert_eq!((starts(), job(&store, 7), wakes.0.borrow().last()), (1, before, Some(&1_000)));
     clock.0.set(clock.0.get() + 1_000);
     block_on(plane.alarm()).unwrap();
     assert_eq!((starts(), job(&store, 7)["state"].as_str()), (2, Some("launched")));

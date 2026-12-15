@@ -4098,12 +4098,9 @@ impl<'a> ControlPlane<'a> {
         if self.store.put_if_absent(&key, crate::io::json(&job)).await? { self.index_claim(&key, &job).await? } else {
             let kept = get_json::<Job>(self.store, &key).await?;
             // Held while GitHub held the job (see `held_by_github`): GitHub queues it again once it lets it go. The
-            // sweep is woken to start it, as it starts every job that waits, so two never start a machine for it.
-            if let Some(mut held) = kept.clone().filter(|j| j.state == "waiting" && j.held_by_github) {
-                held.held_by_github = false;
-                self.keep(&key, &held).await?;
-                return self.timer.wake_in(1_000).await;
-            }
+            // sweep is woken, and it asks GitHub and starts the machine, as it starts every job that waits. Nothing is
+            // written here: a copy read now and written back could undo a machine the sweep started meanwhile.
+            if kept.as_ref().is_some_and(|j| j.state == "waiting" && j.held_by_github) { return self.timer.wake_in(1_000).await }
             let stuck = kept.is_some_and(|j| j.state == "launching" && job.at_ms.saturating_sub(j.at_ms) > 90_000);
             if !stuck { return Ok(()); }
             self.keep(&key, &job).await?;
@@ -6776,6 +6773,18 @@ impl<'a> ControlPlane<'a> {
                     // failed: the sweep asks GitHub again each time, and the queued event GitHub sends once it lets the
                     // job go wakes it (see `launch`). Not counted as a machine that did not start.
                     if held_there {
+                        // Its runner is taken back from GitHub first, which GitHub refuses while the runner runs a job
+                        // (it may have taken another job with its label, the event still on its way): only then is
+                        // its machine ended. Refused or not answered: kept, and asked of again at the next sweep.
+                        let taken_back = match (j.runner_id, &github) {
+                            (None, _) => true,
+                            (Some(id), Some((app, t))) => match github::delete_runner(self.http, &app.api(), t, &Self::owner_of(app), &j.repo, id).await {
+                                Ok(()) => true,
+                                Err(e) => e.contains(": 404 "),
+                            },
+                            (Some(_), None) => false,
+                        };
+                        if !taken_back { active += 1; continue }
                         self.stop_machine(&plane_url, &j).await;
                         j.held_by_github = true;
                         self.unplace(&key, &mut j, "GitHub holds this job back from every runner (an environment's required reviewers or wait timer, say); a machine is started once GitHub queues it").await?;
