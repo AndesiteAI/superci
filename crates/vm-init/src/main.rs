@@ -1,0 +1,493 @@
+//! SuperCI's init: PID 1 in a job's VM (Linux). Mounts what a system needs, sets the VM's address as SuperCI's
+//! network gives it (10.0.2.15/24 through 10.0.2.2, which also resolves), reads the job's config once from the
+//! metadata address, runs what it says, then powers the VM off: the VM ends when the job does.
+//!
+//! The config: `{"run": [program, args...], "env": {"NAME": "value"}}`; the job gets that environment alone. Besides:
+//! - `"root": {"base": "/dev/vda", "own": "/dev/vdb"}`: the job runs in an image: its disk (`base`, read-only) under
+//!   a disk of the job's own (`own`, formatted now), one root through overlayfs, switched to before the job starts.
+//! - `"build": {"disk": "/dev/vda", "layers": [{"url": …, "only": "home/runner/"}]}`: the VM makes an image's disk:
+//!   `disk` formatted, each layer (a gzipped tar, read over HTTP from the computer, `only` the files under a folder
+//!   when said) unpacked on it in order as root, OCI's whiteouts applied. Optional `packages` are installed with the
+//!   image's apt. Then the job, if any, runs as before.
+//!
+//! `mke2fs` is beside it, at `/mke2fs` (a static build of e2fsprogs').
+
+#[cfg(target_os = "linux")]
+mod faults;
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    linux::run();
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use serde_json::Value;
+    use std::ffi::CString;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    const GUEST: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+    const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+    const CONFIG: &str = "169.254.169.254:80";
+    /// How long the metadata address may take to answer, all asks together.
+    const ASKING: Duration = Duration::from_secs(10);
+
+    pub fn run() {
+        let started = Instant::now();
+        let say = |what: &str| println!("superci-init [{:.3}s] {what}", started.elapsed().as_secs_f64());
+        mounts(true);
+        console();
+        // (Both opened now: the job's root, switched to later, need not have them.)
+        let (out, info) = (std::fs::OpenOptions::new().write(true).open("/dev/hvc1"), std::fs::File::open("/proc/meminfo"));
+        std::thread::spawn(move || memory_reports(out, info, Duration::from_secs(1)));
+        let network = network();
+        say(&format!("network: {network}"));
+        let config = config();
+        // (A disk or root not made: no job, rather than one run where it would not be what it asks for.)
+        let made: Vec<Result<String, String>> = config.as_ref().map(|c| [crate::disks::build(&c["build"]), crate::disks::root(&c["root"])].into_iter().flatten().collect()).unwrap_or_default();
+        for said in &made { say(said.as_ref().unwrap_or_else(|e| e)) }
+        let failed = made.iter().any(Result::is_err);
+        let status = match config.as_ref().and_then(|c| c["run"].as_array().filter(|r| !r.is_empty() && !failed).cloned()) {
+            Some(run) => {
+                let argv: Vec<String> = run.iter().map(|a| a.as_str().unwrap_or_default().to_string()).collect();
+                say(&format!("running {}", argv[0]));
+                let env = config.as_ref().and_then(|c| c["env"].as_object().cloned()).unwrap_or_default();
+                std::process::Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(env.iter().map(|(k, v)| (k, v.as_str().unwrap_or_default())))
+                    .spawn().and_then(|job| wait_for_job(job.id())).map_or_else(|e| format!("not started: {e}"), |s| format!("ended: {s}"))
+            }
+            None if failed => "no job: its disk was not made".to_string(),
+            None => format!("no job: {}", config.map_or("no config".into(), |c| c.to_string())),
+        };
+        say(&status);
+        say("power off");
+        // (One statement: what was written, this too, is on its disk before the VM ends; and what was said has left by
+        // the console, as a terminal's output waits to be sent: a power off cut a last line in half, its end lost.)
+        // SAFETY: plain system calls; the VM ends here.
+        unsafe { (libc::tcdrain(2), libc::sync(), libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF)) };
+    }
+
+    /// What the job uses of the VM's memory, said each `every` on the VM's second console (`/dev/hvc1`, where its
+    /// computer gives one: a Mac's), in MB, a line each: the computer gives the VM back what it no longer needs (its
+    /// file cache beyond that) and keeps it. Ends when it can say no more.
+    fn memory_reports(out: std::io::Result<impl Write>, info: std::io::Result<impl Read + std::io::Seek>, every: Duration) {
+        // (No second console, as where its computer gives none: nothing to say.)
+        let (Ok(mut out), Ok(mut info)) = (out, info) else { return };
+        loop {
+            let mut said = String::new();
+            let read = info.rewind().and_then(|()| info.read_to_string(&mut said));
+            let Some(used) = read.ok().and_then(|_| used_mb(&said)) else { return };
+            if writeln!(out, "{used}").is_err() { return }
+            std::thread::sleep(every);
+        }
+    }
+
+    /// In use, from /proc/meminfo: all of it less what is available (free, and file cache it can drop), in MB.
+    fn used_mb(meminfo: &str) -> Option<u64> {
+        let kb = |key: &str| meminfo.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok());
+        Some(kb("MemTotal:")?.saturating_sub(kb("MemAvailable:")?) / 1024)
+    }
+
+    #[test]
+    fn the_memory_in_use_is_said_each_time_until_it_cannot_be() {
+        // (A console that takes two lines, then is gone.)
+        struct Console(Vec<u8>, usize);
+        impl Write for Console {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { if self.1 == 0 { return Err(std::io::ErrorKind::BrokenPipe.into()) } self.0.extend_from_slice(b); if b.ends_with(b"\n") { self.1 -= 1 } Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let info = "MemTotal:       16384000 kB\nMemFree:          1000 kB\nMemAvailable:   12288000 kB\n";
+        let mut console = Console(vec![], 2);
+        memory_reports(Ok(&mut console), Ok(std::io::Cursor::new(info.as_bytes().to_vec())), Duration::ZERO);
+        assert_eq!(String::from_utf8(console.0).unwrap(), "4000\n4000\n");
+        // Its meminfo unreadable, or without either line: nothing said.
+        let mut console = Console(vec![], 2);
+        memory_reports(Ok(&mut console), Ok(std::io::Cursor::new(vec![0xff])), Duration::ZERO);
+        memory_reports(Ok(&mut console), Ok(std::io::Cursor::new(b"MemTotal: 1 kB\n".to_vec())), Duration::ZERO);
+        memory_reports(Ok(&mut console), Ok(std::io::Cursor::new(b"MemAvailable: 1 kB\n".to_vec())), Duration::ZERO);
+        memory_reports(Ok(&mut console), Ok(std::io::Cursor::new(b"MemTotal:\nMemAvailable: 1 kB\n".to_vec())), Duration::ZERO);
+        // (No second console, or no meminfo: nothing said.)
+        memory_reports(Err::<&mut Console, _>(std::io::ErrorKind::NotFound.into()), Ok(std::io::Cursor::new(info.as_bytes().to_vec())), Duration::ZERO);
+        assert!(console.0.is_empty());
+        assert_eq!(used_mb("MemTotal: 1024 kB\nMemAvailable: 4096 kB"), Some(0));
+    }
+
+    /// As PID 1 we inherit orphaned descendants. Reap them while waiting for the foreground job.
+    fn wait_for_job(job: u32) -> std::io::Result<std::process::ExitStatus> {
+        reap_until(job, || {
+            let mut status = 0;
+            // SAFETY: status is writable and -1 waits for any child of this process.
+            let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+            if pid < 0 { Err(std::io::Error::last_os_error()) } else { Ok((pid as u32, status)) }
+        })
+    }
+
+    fn reap_until(job: u32, mut wait: impl FnMut() -> std::io::Result<(u32, i32)>) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt;
+        loop {
+            match wait() {
+                Ok((pid, status)) if pid == job => return Ok(std::process::ExitStatus::from_raw(status)),
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_foreground_jobs_exit_ends_the_wait() {
+        let mut events = [Ok((7, 0)), Err(std::io::Error::from_raw_os_error(libc::EINTR)), Ok((9, 3 << 8))].into_iter();
+        assert_eq!(reap_until(9, || events.next().unwrap()).unwrap().code(), Some(3));
+        // This init test process has no children.
+        assert_eq!(wait_for_job(9).unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
+    /// The VM's console as this program's input and output, whatever it was given: a root that is no initramfs has no
+    /// /dev/console until devtmpfs is mounted.
+    fn console() {
+        let _ = std::fs::OpenOptions::new().read(true).write(true).open("/dev/console").map(|c| {
+            use std::os::fd::AsRawFd;
+            // SAFETY: dup2 onto the standard descriptors.
+            unsafe { (libc::dup2(c.as_raw_fd(), 0), libc::dup2(c.as_raw_fd(), 1), libc::dup2(c.as_raw_fd(), 2)) }
+        });
+    }
+
+    pub fn mounts(ram_tmp: bool) {
+        // (As a system's own start makes them: terminals, shared memory, and the links to a process's own files
+        // that shells use for `<(…)`.)
+        for (what, at, kind, data) in [("proc", "/proc", "proc", ""), ("sysfs", "/sys", "sysfs", ""), ("devtmpfs", "/dev", "devtmpfs", ""), ("devpts", "/dev/pts", "devpts", "newinstance,ptmxmode=0666,mode=0620,gid=5"),
+            ("tmpfs", "/dev/shm", "tmpfs", "mode=1777"), ("tmpfs", "/run", "tmpfs", "mode=0755"), ("tmpfs", "/tmp", "tmpfs", "mode=1777"), ("cgroup2", "/sys/fs/cgroup", "cgroup2", "")] {
+            if at == "/tmp" && !ram_tmp { continue }
+            let _ = std::fs::create_dir_all(at);
+            let c = |s: &str| CString::new(s).unwrap_or_default();
+            // SAFETY: mount(2) with valid strings.
+            let data = (!data.is_empty()).then(|| c(data));
+            unsafe { libc::mount(c(what).as_ptr(), c(at).as_ptr(), c(kind).as_ptr(), 0, data.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast())) };
+        }
+        for (link, to) in [("/dev/fd", "/proc/self/fd"), ("/dev/stdin", "/proc/self/fd/0"), ("/dev/stdout", "/proc/self/fd/1"), ("/dev/stderr", "/proc/self/fd/2"), ("/dev/ptmx", "pts/ptmx")] {
+            let _ = std::fs::remove_file(link);
+            let _ = std::os::unix::fs::symlink(to, link);
+        }
+        let _ = std::fs::create_dir_all("/etc");
+        // Full Ubuntu images link this into systemd-resolved’s runtime directory. The VM supplies its own DNS.
+        let _ = std::fs::remove_file("/etc/resolv.conf");
+        let _ = std::fs::write("/etc/resolv.conf", format!("nameserver {GATEWAY}\n"));
+    }
+
+    /// lo and eth0 up, the VM's address, the default route; what was done.
+    fn network() -> String {
+        // SAFETY: ioctls on a socket with structures filled as each asks.
+        unsafe {
+            let s = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            let mut said = vec![];
+            for name in ["lo", "eth0"] {
+                let mut r: libc::ifreq = std::mem::zeroed();
+                r.ifr_name.iter_mut().zip(name.bytes()).for_each(|(c, b)| *c = b as libc::c_char);
+                if name == "eth0" {
+                    r.ifr_ifru.ifru_addr = sockaddr(GUEST);
+                    said.push(libc::ioctl(s, libc::SIOCSIFADDR as _, &r));
+                    r.ifr_ifru.ifru_netmask = sockaddr(MASK);
+                    said.push(libc::ioctl(s, libc::SIOCSIFNETMASK as _, &r));
+                }
+                said.push(libc::ioctl(s, libc::SIOCGIFFLAGS as _, &mut r));
+                r.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+                said.push(libc::ioctl(s, libc::SIOCSIFFLAGS as _, &r));
+            }
+            let mut route: libc::rtentry = std::mem::zeroed();
+            route.rt_dst = sockaddr(Ipv4Addr::UNSPECIFIED);
+            route.rt_genmask = sockaddr(Ipv4Addr::UNSPECIFIED);
+            route.rt_gateway = sockaddr(GATEWAY);
+            route.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+            said.push(libc::ioctl(s, libc::SIOCADDRT as _, &route));
+            libc::close(s);
+            match said.iter().all(|r| *r == 0) { true => format!("{GUEST}/24 through {GATEWAY}"), false => format!("not set ({said:?}: {})", std::io::Error::last_os_error()) }
+        }
+    }
+
+    fn sockaddr(ip: Ipv4Addr) -> libc::sockaddr {
+        let a = libc::sockaddr_in { sin_family: libc::AF_INET as libc::sa_family_t, sin_port: 0, sin_addr: libc::in_addr { s_addr: u32::from(ip).to_be() }, sin_zero: [0; 8] };
+        // SAFETY: a sockaddr_in fits a sockaddr (both 16 bytes).
+        unsafe { std::mem::transmute::<libc::sockaddr_in, libc::sockaddr>(a) }
+    }
+
+    /// The job's config from the metadata address, asked until it answers.
+    fn config() -> Option<Value> {
+        let start = Instant::now();
+        loop {
+            let got = TcpStream::connect_timeout(&CONFIG.parse().unwrap(), Duration::from_secs(1)).ok().and_then(|mut s| {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut b = vec![];
+                let _ = s.write_all(b"GET /superci/config HTTP/1.1\r\nhost: 169.254.169.254\r\nconnection: close\r\n\r\n").and_then(|_| s.read_to_end(&mut b));
+                let text = String::from_utf8_lossy(&b).into_owned();
+                text.strip_prefix("HTTP/1.1 200").and_then(|t| t.split_once("\r\n\r\n")).map(|(_, body)| body.to_string())
+            });
+            if let Some(body) = got { return serde_json::from_str(&body).ok() }
+            if start.elapsed() > ASKING { return None }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod disks {
+    use crate::faults::Step;
+    use serde_json::Value;
+    use std::ffi::CString;
+    use std::io::{BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::Duration;
+
+    const MKE2FS: &str = "/mke2fs";
+
+    fn c(s: &str) -> CString { CString::new(s).unwrap_or_default() }
+
+    /// A system call's outcome: what failed, said, when it did.
+    #[track_caller]
+    fn sys(r: libc::c_int, what: impl FnOnce() -> String) -> Result<(), String> {
+        match r { 0 => Ok(()), _ => Err(std::io::Error::last_os_error()) }.step().map_err(|e| format!("{}: {e}", what()))
+    }
+
+    #[track_caller]
+    fn mount(what: &str, at: &str, kind: &str, flags: libc::c_ulong, data: &str) -> Result<(), String> {
+        let _ = std::fs::create_dir_all(at);
+        // SAFETY: mount(2) with valid strings.
+        sys(unsafe { libc::mount(c(what).as_ptr(), c(at).as_ptr(), c(kind).as_ptr(), flags, c(data).as_ptr().cast()) }, || format!("{what} not mounted at {at}"))
+    }
+
+    #[track_caller]
+    fn format(disk: &str) -> Result<(), String> {
+        let out = std::process::Command::new(MKE2FS).args(["-q", "-F", "-t", "ext4", "-E", "lazy_itable_init=1,lazy_journal_init=1", disk]).output().step().map_err(|e| format!("{MKE2FS}: {e}"))?;
+        out.status.success().then_some(()).ok_or_else(|| format!("{disk} not formatted: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+
+    /// The job's root: the image's disk read-only, the job's own on it, switched to. What was done.
+    pub fn root(said: &Value) -> Option<Result<String, String>> {
+        let (base, own) = said["base"].as_str().zip(said["own"].as_str())?;
+        let done = (|| {
+            mount(base, "/lower", "ext4", libc::MS_RDONLY, "")?;
+            format(own)?;
+            mount(own, "/upper", "ext4", 0, "")?;
+            for d in ["/upper/data", "/upper/work"] { std::fs::create_dir_all(d).step().map_err(|e| e.to_string())? }
+            mount("overlay", "/newroot", "overlay", 0, "lowerdir=/lower,upperdir=/upper/data,workdir=/upper/work")?;
+            // The job's temporary files share its disk budget with the checkout.
+            std::fs::create_dir("/upper/tmp").step().map_err(|e| e.to_string())?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions("/upper/tmp", std::fs::Permissions::from_mode(0o1777)).step().map_err(|e| e.to_string())?;
+            mount("/upper/tmp", "/newroot/tmp", "", libc::MS_BIND, "")?;
+            // Docker's files on the job's own disk itself (its overlay2 cannot be on an overlay), as on a machine.
+            for d in ["/upper/docker", "/newroot/var/lib/docker"] { std::fs::create_dir_all(d).step().map_err(|e| e.to_string())? }
+            mount("/upper/docker", "/newroot/var/lib/docker", "", libc::MS_BIND, "")?;
+            // EROFS can mount image files directly from ext4. Give a fresh runner workspace the job's own disk.
+            // An image that provides its own workspace keeps its files and layout.
+            let home = Path::new("/newroot/home/runner");
+            let work = "/newroot/home/runner/work";
+            if let Ok(owner) = home.symlink_metadata() {
+                use std::os::unix::fs::MetadataExt;
+                if owner.is_dir() && Path::new(work).symlink_metadata().is_err() {
+                    let source = "/upper/workspace";
+                    std::fs::create_dir(source).step().map_err(|e| e.to_string())?;
+                    std::os::unix::fs::chown(source, Some(owner.uid()), Some(owner.gid())).step().map_err(|e| e.to_string())?;
+                    mount(source, work, "", libc::MS_BIND, "")?;
+                }
+            }
+            std::env::set_current_dir("/newroot").step().map_err(|e| e.to_string())?;
+            mount(".", "/", "", libc::MS_MOVE, "")?;
+            // SAFETY: chroot(2) into the folder just moved to /.
+            sys(unsafe { libc::chroot(c(".").as_ptr()) }, || "chroot".into())?;
+            std::env::set_current_dir("/").step().map_err(|e| e.to_string())?;
+            crate::linux::mounts(false);
+            // The runner starts through runuser. Load the image's /etc/environment for that user session.
+            let pam = Path::new("/etc/pam.d/runuser");
+            if pam.is_file() {
+                let mut session = std::fs::OpenOptions::new().append(true).open(pam).step().map_err(|e| e.to_string())?;
+                writeln!(session, "\nsession optional pam_env.so").step().map_err(|e| e.to_string())?;
+            }
+            Ok::<(), String>(())
+        })();
+        Some(done.map(|_| format!("root: {base} under {own}")).map_err(|e| format!("root: {e}")))
+    }
+
+    /// An image's disk made from its layers. What was done.
+    pub fn build(said: &Value) -> Option<Result<String, String>> {
+        let disk = said["disk"].as_str()?;
+        let done = (|| {
+            format(disk)?;
+            mount(disk, "/image", "ext4", 0, "")?;
+            let layers = said["layers"].as_array().cloned().unwrap_or_default();
+            // (Each layer said as it is done: a long build shows how far it is.)
+            let n = layers.iter().enumerate().try_fold(0, |n, (i, layer)| {
+                let got = unpack(layer["url"].as_str().unwrap_or_default(), layer["only"].as_str().unwrap_or_default(), Path::new("/image"))?;
+                println!("layer {} of {} unpacked", i + 1, layers.len());
+                Ok::<u64, String>(n + got)
+            })?;
+            runner_user(Path::new("/image"))?;
+            let packages: Vec<&str> = said["packages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !packages.is_empty() { install_packages(&packages)? }
+            Ok::<u64, String>(n)
+        })();
+        // (Made or not, the disk let go of: what was written is on it.)
+        // SAFETY: sync(2) and umount(2).
+        unsafe { libc::sync(); libc::umount(c("/image").as_ptr()) };
+        Some(done.map(|n| format!("build: {disk} made, {n} files")).map_err(|e| format!("build: {e}")))
+    }
+
+    /// Installs the packages while the image is writable, using its own distribution's signed apt indexes.
+    fn install_packages(packages: &[&str]) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        mount("/dev", "/image/dev", "", libc::MS_BIND, "")?;
+        let mut apt = std::process::Command::new("/bin/sh");
+        apt.args(["-ec", r#"
+state=$(mktemp -d)
+if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then
+    mv /etc/resolv.conf "$state/resolv.conf"
+fi
+trap 'rm -f /etc/resolv.conf; if [ -e "$state/resolv.conf" ] || [ -L "$state/resolv.conf" ]; then mv "$state/resolv.conf" /etc/resolv.conf; fi; rm -rf "$state"' EXIT
+printf 'nameserver 10.0.2.2\n' > /etc/resolv.conf
+chmod 755 "$state"
+mkdir "$state/lists"
+apt-get -o Dir::State::lists="$state/lists" -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update -qq
+apt-get -o Dir::State::lists="$state/lists" -o Acquire::Retries=3 install -y --no-install-recommends "$@"
+"#, "apt"]).args(packages).env_clear()
+            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("DEBIAN_FRONTEND", "noninteractive");
+        // SAFETY: in the child before exec, these use the literal paths with chroot(2) and chdir(2).
+        unsafe { apt.pre_exec(|| std::os::unix::fs::chroot("/image").and_then(|()| std::env::set_current_dir("/"))); }
+        let status = apt.status();
+        // SAFETY: umount(2) with a valid string. The child has exited before releasing the bind mount.
+        let unmounted = unsafe { libc::umount(c("/image/dev").as_ptr()) };
+        let status = status.map_err(|e| format!("apt: {e}"))?;
+        if !status.success() { return Err(format!("apt: {status}")) }
+        sys(unmounted, || "the image's /dev was not unmounted".into())
+    }
+
+    /// GitHub's `runner` account (uid and gid 1001, sudo without a password, as GitHub's runner image has it) in an
+    /// image that has none (a slim one): its runner is started as it.
+    fn runner_user(root: &Path) -> Result<(), String> {
+        let etc = root.join("etc");
+        let has = |file: &str| std::fs::read_to_string(etc.join(file)).is_ok_and(|t| t.lines().any(|l| l.starts_with("runner:")));
+        let add = |file: &str, line: &str| -> Result<(), String> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(etc.join(file)).step().map_err(|e| format!("{file}: {e}"))?;
+            writeln!(f, "{line}").step().map_err(|e| format!("{file}: {e}"))
+        };
+        if !etc.join("passwd").exists() || has("passwd") { return Ok(()) }
+        // (Each added as a step of its own too.)
+        add("passwd", "runner:x:1001:1001:runner:/home/runner:/bin/bash").step()?;
+        if !has("group") { add("group", "runner:x:1001:").step()? }
+        if etc.join("shadow").exists() && !has("shadow") { add("shadow", "runner:*:19000:0:99999:7:::").step()? }
+        if etc.join("sudoers.d").is_dir() {
+            let at = etc.join("sudoers.d/runner");
+            std::fs::write(&at, "runner ALL=(ALL) NOPASSWD:ALL\n").step().map_err(|e| format!("sudoers: {e}"))?;
+            std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o440)).step().map_err(|e| format!("sudoers: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// A layer read from `url` (plain HTTP, through the job's network) onto `to`: its files, those under `only`
+    /// when said, its whiteouts applied. How many files.
+    fn unpack(url: &str, only: &str, to: &Path) -> Result<u64, String> {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(Layer::open(url)?));
+        tar.set_preserve_permissions(true);
+        tar.set_preserve_ownerships(true);
+        tar.set_unpack_xattrs(true);
+        tar.set_overwrite(true);
+        let mut n = 0;
+        for entry in tar.entries().step().map_err(|e| format!("{url}: {e}"))? {
+            let mut entry = entry.step().map_err(|e| format!("{url}: {e}"))?;
+            // (A folder's name as a layer writes it, `f/`, is the folder `f`.)
+            let path: PathBuf = entry.path().step().map_err(|e| format!("{url}: {e}"))?.components().collect();
+            if !path.starts_with(only) || path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) { continue }
+            let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let parent: PathBuf = to.join(path.parent().unwrap_or(Path::new("")));
+            // OCI's whiteouts: `.wh..wh..opq` empties its folder of what lower layers put there; `.wh.NAME` takes NAME out.
+            if name == ".wh..wh..opq" {
+                for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() { remove(&e.path()) }
+                continue
+            }
+            if let Some(gone) = name.strip_prefix(".wh.") { remove(&parent.join(gone)); continue }
+            // (A file where a folder was, or the reverse: the later layer's.)
+            let at = to.join(&path);
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir() != entry.header().entry_type().is_dir()) { remove(&at) }
+            // (A hard link to a file of the image, made here: the target named from the image's root.)
+            if entry.header().entry_type() == tar::EntryType::Link {
+                let target = entry.link_name().step().map_err(|e| format!("{url}: {e}"))?.unwrap_or_default().into_owned();
+                // (Not one to a place outside the image, nor to a file of a part not taken.)
+                if target.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) || !target.starts_with(only) { continue }
+                remove(&at);
+                std::fs::hard_link(to.join(&target), &at).step().map_err(|e| format!("{url}: {} to {}: {e}", path.display(), target.display()))?;
+            } else {
+                entry.unpack_in(to).step().map_err(|e| format!("{url}: {}: {}", path.display(), chain(&e)))?;
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// A layer's bytes from `url` (plain HTTP), asked for again when its connection drops or ends short (a job VM's
+    /// network can reset one under load): read again from the start, what was read already passed over.
+    struct Layer { url: String, r: BufReader<TcpStream>, len: u64, got: u64, asked: u32 }
+
+    impl Layer {
+        const MOST: u32 = 4;
+
+        fn open(url: &str) -> Result<Self, String> {
+            let (r, len) = Self::ask(url)?;
+            Ok(Layer { url: url.to_string(), r, len, got: 0, asked: 1 })
+        }
+
+        /// Its answer read up to the body, and the body's length.
+        fn ask(url: &str) -> Result<(BufReader<TcpStream>, u64), String> {
+            let rest = url.strip_prefix("http://").ok_or_else(|| format!("{url}: not http://"))?;
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let mut s = TcpStream::connect(host).step().map_err(|e| format!("{url}: {e}"))?;
+            let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+            write!(s, "GET /{path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n").step().map_err(|e| format!("{url}: {e}"))?;
+            let mut r = BufReader::new(s);
+            let mut head = vec![];
+            loop {
+                let mut b = [0u8];
+                r.read_exact(&mut b).step().map_err(|e| format!("{url}: {e}"))?;
+                head.push(b[0]);
+                if head.ends_with(b"\r\n\r\n") { break }
+            }
+            let head = String::from_utf8_lossy(&head);
+            if !head.starts_with("HTTP/1.1 200") { return Err(format!("{url}: {}", head.lines().next().unwrap_or_default())) }
+            // (One that does not say its length is read to its end, as it is.)
+            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+            Ok((r, len))
+        }
+    }
+
+    impl Read for Layer {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                let cut = match self.r.read(buf).step() {
+                    Ok(0) if self.got < self.len => "it ended short".to_string(),
+                    Ok(n) => { self.got += n as u64; return Ok(n) }
+                    Err(e) => e.to_string(),
+                };
+                if self.asked == Self::MOST { return Err(std::io::Error::other(format!("{cut} (asked {} times)", Self::MOST))) }
+                println!("{}: {cut}: asked again, from byte {}", self.url, self.got);
+                let (mut r, len) = Self::ask(&self.url).map_err(std::io::Error::other)?;
+                // (What was read already passed over: a short pass leaves the rest wrong, which the gzip check says.)
+                let _ = std::io::copy(&mut (&mut r).take(self.got), &mut std::io::sink());
+                (self.r, self.len, self.asked) = (r, len, self.asked + 1);
+            }
+        }
+    }
+
+    /// An error and what caused it.
+    fn chain(e: &dyn std::error::Error) -> String {
+        let mut said = e.to_string();
+        let mut at = e.source();
+        while let Some(c) = at { said.push_str(&format!(": {c}")); at = c.source() }
+        said
+    }
+
+    fn remove(p: &Path) {
+        let _ = std::fs::symlink_metadata(p).map(|m| if m.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) });
+    }
+}
