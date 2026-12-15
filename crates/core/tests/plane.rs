@@ -990,6 +990,68 @@ fn a_held_job_begun_by_a_runner_event_while_github_was_asked_keeps_what_the_even
 }
 
 #[test]
+fn a_held_job_begun_by_a_runner_event_as_github_queued_it_gets_no_machine_over_it() {
+    let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
+    let adopt = std::cell::Cell::new(false);
+    let store = Mem::default();
+    let said = github_saying(&status, &busy);
+    // GitHub queues held job 7, and while the sweep asks it so, another job's runner takes job 7 (see `started`).
+    let clouds = With(FakeClouds::default(), |r: &Request, body: &str| {
+        if adopt.replace(false) && r.method == "GET" && r.url.ends_with("/actions/jobs/7") {
+            let mut kept = store.0.borrow_mut();
+            let mut seven: serde_json::Value = serde_json::from_str(&kept["job:7"]).unwrap();
+            let rev = seven["rev"].as_u64().unwrap_or(0) + 1;
+            (seven["state"], seven["machine_id"], seven["runner"], seven["began"], seven["seen_in_progress"], seven["rev"]) = ("running".into(), "adopted".into(), "adopted".into(), true.into(), true.into(), rev.into());
+            kept.insert("job:7".into(), seven.to_string());
+        }
+        said(r, body)
+    });
+    let (wakes, cache, own) = (Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    let starts = || own.0.borrow().iter().filter(|c| c.starts_with("start")).count();
+    block_on(plane.handle(webhook("queued", None)));
+    clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    assert_eq!(job(&store, 7)["held_by_github"].as_bool(), Some(true));
+    (status.set("queued"), adopt.set(true));
+    clock.0.set(clock.0.get() + 60_000);
+    block_on(plane.alarm()).unwrap();
+    let seven = job(&store, 7);
+    assert_eq!((starts(), seven["state"].as_str(), seven["machine_id"].as_str()), (1, Some("running"), Some("adopted")), "{seven}");
+}
+
+#[test]
+fn a_held_job_is_charged_for_its_machine_and_not_for_its_wait() {
+    let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
+    let clouds = With(FakeClouds::default(), github_saying(&status, &busy));
+    let (store, wakes, cache, own) = (Mem::default(), Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    let cost = || superci_core::plane::job_usd(&serde_json::from_value(job(&store, 7)).unwrap(), clock.0.get());
+    block_on(plane.handle(webhook("queued", None)));
+    clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    let machine = cost();
+    assert!(machine > 0.0 && job(&store, 7)["held_by_github"].as_bool() == Some(true), "{}", job(&store, 7));
+    // An hour on hold, then refused: what its one machine cost, and nothing for the hour.
+    clock.0.set(clock.0.get() + 3_600_000);
+    block_on(plane.alarm()).unwrap();
+    assert!((cost() - machine).abs() < 1e-12, "{} then {}", machine, cost());
+    status.set("completed");
+    clock.0.set(clock.0.get() + 60_000);
+    block_on(plane.alarm()).unwrap();
+    assert_eq!(job(&store, 7)["state"].as_str(), Some("cancelled"));
+    assert!((cost() - machine).abs() < 1e-12, "{} then {}", machine, cost());
+}
+
+#[test]
 fn a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine() {
     let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
     let clouds = With(FakeClouds::default(), github_saying(&status, &busy));
@@ -10815,6 +10877,8 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         a_held_jobs_machine_given_to_another_job_while_its_runner_was_taken_back_is_left_to_it,
         a_held_jobs_machine_kept_for_another_job_while_its_runner_was_taken_back_is_not_ended,
         a_held_job_begun_by_a_runner_event_while_github_was_asked_keeps_what_the_event_wrote,
+        a_held_job_begun_by_a_runner_event_as_github_queued_it_gets_no_machine_over_it,
+        a_held_job_is_charged_for_its_machine_and_not_for_its_wait,
         a_job_whose_machine_never_starts_while_github_cannot_be_asked_fails_here_alone,
         a_start_cut_off_midway_is_placed_again_by_the_sweep,
         a_runner_that_takes_a_job_whose_machine_failed_leaves_its_own_job_a_new_machine,

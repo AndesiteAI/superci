@@ -3155,6 +3155,9 @@ impl<'a> ControlPlane<'a> {
             until_now.ended_ms = Some(now);
             until_now.earlier_usd = 0.0;
             j.earlier_usd += job_usd(&until_now, now);
+            // Its rate and start go with it (the next machine sets its own): a job with none is charged what its
+            // machines cost, `earlier_usd`, and nothing for its wait.
+            (j.usd_per_hour, j.waiting_usd_per_hour, j.launched_ms) = (None, None, None);
         }
         self.withdraw_runner(j).await;
         if let (Some(id), Some(runner)) = (&j.machine_id, &j.runner) { let _ = self.store.delete(&format!("assign:{id}:{runner}")).await; }
@@ -6843,7 +6846,12 @@ impl<'a> ControlPlane<'a> {
                         None => None,
                     };
                     match status.as_deref() {
-                        Some("queued") => j.held_by_github = false,
+                        // (Its hold cleared only over the record as read before GitHub was asked: a runner event that
+                        // began the job meanwhile wrote what stands, and no machine is started over it.)
+                        Some("queued") => {
+                            j.held_by_github = false;
+                            if !self.keep_unchanged(&key, &j).await? { active += 1; continue }
+                        }
                         Some(s) if github::held(s) => { active += 1; continue }
                         Some(s) => {
                             j.state = if s == "in_progress" { "done" } else { "cancelled" }.into();
