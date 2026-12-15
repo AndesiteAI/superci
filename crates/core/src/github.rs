@@ -276,21 +276,52 @@ pub async fn job_log(http: &dyn Http, api: &str, token: &str, repo: &str, job_id
     }
 }
 
-/// Whether an organization's default runner group (where SuperCI registers its runners) lets public repositories'
-/// jobs reach them: GitHub's default for an organization is not. Needs self-hosted runners (read).
-pub async fn default_group_public(http: &dyn Http, api: &str, token: &str, org: &str) -> Result<bool> {
-    Ok(gh(http, api, "GET", &format!("/orgs/{org}/actions/runner-groups/1"), token, None).await?["allows_public_repositories"] == true)
+/// The default runner group's id: where an organization's runners register unless another is chosen, and the only
+/// group of a personal account's repository.
+pub const DEFAULT_RUNNER_GROUP: u64 = 1;
+
+/// The organization's runner group a public repository's runners register in, so that GitHub gives its jobs to them:
+/// GitHub gives a public repository's job only to a runner whose group allows public repositories and lets that
+/// repository use it. A group given the repository by name (visibility "selected") first, then one every repository
+/// may use (visibility "all"), the default group before others. `repo` None: every repository of the organization
+/// alike, so only a group of the second kind. None: no group would take its jobs. Needs self-hosted runners (read).
+pub async fn public_runner_group(http: &dyn Http, api: &str, token: &str, org: &str, repo: Option<&str>) -> Result<Option<u64>> {
+    let groups = gh(http, api, "GET", &format!("/orgs/{org}/actions/runner-groups?per_page=100"), token, None).await?;
+    let open: Vec<&serde_json::Value> = groups["runner_groups"].as_array().into_iter().flatten().filter(|g| g["allows_public_repositories"] == true).collect();
+    if let Some(repo) = repo {
+        for group in open.iter().filter(|g| g["visibility"] == "selected") {
+            let Some(id) = group["id"].as_u64() else { continue };
+            if group_has_repo(http, api, token, org, id, repo).await? { return Ok(Some(id)) }
+        }
+    }
+    let mut every: Vec<&serde_json::Value> = open.into_iter().filter(|g| g["visibility"] == "all").collect();
+    every.sort_by_key(|g| g["default"] != true);
+    Ok(every.first().and_then(|g| g["id"].as_u64()))
 }
 
-/// GitHub's page where an organization's default runner group allows public repositories.
-pub fn default_group_page(org: &str) -> String { format!("https://github.com/organizations/{org}/settings/actions/runner-groups/1") }
+/// Whether a runner group with visibility "selected" lets a repository use it.
+async fn group_has_repo(http: &dyn Http, api: &str, token: &str, org: &str, group: u64, repo: &str) -> Result<bool> {
+    const PAGE: usize = 100;
+    for page in 1.. {
+        let r = gh(http, api, "GET", &format!("/orgs/{org}/actions/runner-groups/{group}/repositories?per_page={PAGE}&page={page}"), token, None).await?;
+        let repos = r["repositories"].as_array().cloned().unwrap_or_default();
+        if repos.iter().any(|r| r["full_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(repo))) { return Ok(true) }
+        if repos.len() < PAGE { break }
+    }
+    Ok(false)
+}
 
-/// A just-in-time runner for exactly one job: org-level for organizations (runner group 1 is the default group),
-/// repository level for personal accounts. `work_folder`: where it checks out code (/home/runner/work, as on GitHub's
-/// hosted runners).
-pub async fn jit_config(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, name: &str, labels: &[&str], work_folder: &str) -> Result<(String, u64)> {
+/// GitHub's page of an organization's runner groups, where one is made or allowed public repositories.
+pub fn runner_groups_page(org: &str) -> String { format!("https://github.com/organizations/{org}/settings/actions/runner-groups") }
+
+/// A just-in-time runner for exactly one job: org-level for organizations, in runner group `group`
+/// (`DEFAULT_RUNNER_GROUP` unless a public repository's job needs another, see `public_runner_group`), repository
+/// level for personal accounts. `work_folder`: where it checks out code (/home/runner/work, as on GitHub's hosted
+/// runners).
+#[allow(clippy::too_many_arguments)]
+pub async fn jit_config(http: &dyn Http, api: &str, token: &str, owner: &Owner, repo: &str, group: u64, name: &str, labels: &[&str], work_folder: &str) -> Result<(String, u64)> {
     let path = if owner.org { format!("/orgs/{}/actions/runners/generate-jitconfig", owner.login) } else { format!("/repos/{repo}/actions/runners/generate-jitconfig") };
-    let r = gh(http, api, "POST", &path, token, Some(serde_json::json!({ "name": name, "runner_group_id": 1, "labels": labels, "work_folder": work_folder }))).await?;
+    let r = gh(http, api, "POST", &path, token, Some(serde_json::json!({ "name": name, "runner_group_id": group, "labels": labels, "work_folder": work_folder }))).await?;
     Ok((r["encoded_jit_config"].as_str().ok_or("no runner config")?.to_string(), r["runner"]["id"].as_u64().unwrap_or_default()))
 }
 
@@ -662,7 +693,7 @@ mod tests {
         assert_eq!(link(|_| answer(500, serde_json::json!({}))).unwrap_err(), "GitHub would not give its log: 500");
         assert!(link(|_| Ok(crate::io::Response::new(302, "text/plain", ""))).unwrap_err().contains("did not say where"));
         // A runner made with no configuration; a job with no status.
-        assert_eq!(run(jit_config(&Answers(|_| answer(201, serde_json::json!({}))), API, "t", &Owner { org: true, login: "acme".into() }, "acme/app", "r", &["superci"], "/w")).unwrap_err(), "no runner config");
+        assert_eq!(run(jit_config(&Answers(|_| answer(201, serde_json::json!({}))), API, "t", &Owner { org: true, login: "acme".into() }, "acme/app", DEFAULT_RUNNER_GROUP, "r", &["superci"], "/w")).unwrap_err(), "no runner config");
         assert_eq!(run(job_state(&Answers(|_| answer(200, serde_json::json!({}))), API, "t", "acme/app", 7)).unwrap_err(), "no job status");
     }
 

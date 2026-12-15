@@ -74,7 +74,7 @@ impl Idle {
         let install = installs.iter().find(|i| i.account == owner).expect("the App is installed on the repository's owner");
         let token = block_on(github::installation_token(&http, &app, install.id, now_ms())).unwrap();
         let label = format!("superci-leaktest-{}", superci_core::crypto::random_id(8));
-        let (jit, id) = block_on(github::jit_config(&http, &app.api(), &token, &Owner { org: false, login: owner.into() }, &repo, name, &[&label], "/home/runner/work")).unwrap();
+        let (jit, id) = block_on(github::jit_config(&http, &app.api(), &token, &Owner { org: false, login: owner.into() }, &repo, github::DEFAULT_RUNNER_GROUP, name, &[&label], "/home/runner/work")).unwrap();
         Idle { jit, id, token, repo, http, stand_ins }
     }
 

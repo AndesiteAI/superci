@@ -463,9 +463,9 @@ impl GitHub {
             // A repository by its id (docs.github.com/rest/repos/repos#get-a-repository, as `/repositories/{id}`).
             ("GET", ["repositories", id]) => { drop(h); let r = self.repo(); if r["id"].to_string() == *id { ok(200, r) } else { ok(404, json!({ "message": "Not Found", "documentation_url": "https://docs.github.com/rest/repos/repos#get-a-repository", "status": "404" })) } }
             ("GET", ["installation", "repositories"]) => { let selection = if h.selected { "selected" } else { "all" }; drop(h); ok(200, json!({ "total_count": 1, "repository_selection": selection, "repositories": [self.repo()] })) }
-            // The default runner group (docs.github.com/rest/actions/self-hosted-runner-groups#get-a-self-hosted-runner-group-for-an-organization).
-            ("GET", ["orgs", OWNER, "actions", "runner-groups", "1"]) => ok(200, json!({ "id": 1, "name": "Default", "visibility": "all", "default": true, "inherited": false,
-                "allows_public_repositories": !h.group_private_only, "restricted_to_workflows": false, "selected_workflows": [] })),
+            // The organization's runner groups, the default one alone (docs.github.com/rest/actions/self-hosted-runner-groups#list-self-hosted-runner-groups-for-an-organization).
+            ("GET", ["orgs", OWNER, "actions", "runner-groups"]) => ok(200, json!({ "total_count": 1, "runner_groups": [{ "id": 1, "name": "Default", "visibility": "all", "default": true, "inherited": false,
+                "allows_public_repositories": !h.group_private_only, "restricted_to_workflows": false, "selected_workflows": [] }] })),
             // A runner for one job (docs.github.com/rest/actions/self-hosted-runners).
             // (A personal account's App registers its runners in each repository: the same, there.)
             ("POST", ["orgs", OWNER, "actions", "runners", "generate-jitconfig"] | ["repos", OWNER, "app", "actions", "runners", "generate-jitconfig"]) => {

@@ -2856,7 +2856,7 @@ fn a_control_plane_with_gitlab_alone_and_runners_is_ready_for_jobs() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A public repository allowed whose organization's runner group refuses public repositories: `superci status` says
+/// A public repository allowed that no runner group of its organization would take: `superci status` says
 /// its jobs would wait, with GitHub's page.
 #[test]
 fn status_says_when_the_runner_group_refuses_an_allowed_public_repository() {
@@ -2868,7 +2868,7 @@ fn status_says_when_the_runner_group_refuses_an_allowed_public_repository() {
     let o = superci(&home, &["public_repos", "create", "acme/app"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let said = String::from_utf8_lossy(&superci(&home, &["status"]).stdout).into_owned();
-    assert!(said.contains("Public jobs   would wait: acme's runner group does not allow public repositories (acme/app); allow them at https://github.com/organizations/acme/settings/actions/runner-groups/1"), "{said}");
+    assert!(said.contains("Public jobs   would wait: no runner group of acme's both allows public repositories and lets acme/app use it; allow it in one at https://github.com/organizations/acme/settings/actions/runner-groups"), "{said}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

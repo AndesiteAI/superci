@@ -160,8 +160,12 @@ mod faults {
     }
 }
 
-// What acme's default runner group says of public repositories (None: GitHub does not answer).
-thread_local! { static GROUP_PUBLIC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+// What acme's default runner group says of public repositories (None: GitHub does not answer), and whether acme also
+// has group 8, which allows public repositories and lets acme/site-public alone use it.
+thread_local! {
+    static GROUP_PUBLIC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static GROUP_SELECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[derive(Default)]
 struct FakeClouds { calls: RefCell<Vec<(String, String, String)>>, headers: RefCell<Vec<(String, Vec<(String, String)>)>> }
 #[async_trait(?Send)]
@@ -183,8 +187,15 @@ impl Http for FakeClouds {
             assert_eq!(r.header("authorization"), Some("Bearer ghs_beta"), "registered with the second organization's own token");
             return json(serde_json::json!({ "encoded_jit_config": "JITBETA", "runner": { "id": 6 } }));
         }
-        if u == "https://api.github.com/orgs/acme/actions/runner-groups/1" {
-            if let Some(ok) = GROUP_PUBLIC.with(|g| g.get()) { return Ok(Response::new(200, "application/json", serde_json::json!({ "id": 1, "allows_public_repositories": ok }).to_string())) }
+        if u == "https://api.github.com/orgs/acme/actions/runner-groups?per_page=100" {
+            if let Some(ok) = GROUP_PUBLIC.with(|g| g.get()) {
+                let mut groups = vec![serde_json::json!({ "id": 1, "visibility": "all", "default": true, "allows_public_repositories": ok })];
+                if GROUP_SELECTED.with(|g| g.get()) { groups.push(serde_json::json!({ "id": 8, "visibility": "selected", "default": false, "allows_public_repositories": true })) }
+                return Ok(Response::new(200, "application/json", serde_json::json!({ "total_count": groups.len(), "runner_groups": groups }).to_string()))
+            }
+        }
+        if u == "https://api.github.com/orgs/acme/actions/runner-groups/8/repositories?per_page=100&page=1" {
+            return Ok(Response::new(200, "application/json", serde_json::json!({ "total_count": 1, "repositories": [{ "full_name": "acme/site-public" }] }).to_string()))
         }
         // A public repository's runs: one from the repository itself, one from a fork's pull request.
         if u == "https://api.github.com/repos/acme/site-public/actions/runs/3" { return Ok(Response::new(200, "application/json", serde_json::json!({ "event": "push", "repository": { "id": 1 }, "head_repository": { "id": 1 } }).to_string())); }
@@ -1981,6 +1992,47 @@ fn a_machine_that_fails_to_start_is_tried_again_and_a_job_with_no_place_fails_at
 }
 
 #[test]
+fn a_public_repositorys_runner_registers_in_the_runner_group_that_allows_it_and_a_private_ones_in_the_default_group() {
+    // acme's default group refuses public repositories; group 8 allows them, for acme/site-public alone.
+    GROUP_PUBLIC.with(|g| g.set(Some(false)));
+    GROUP_SELECTED.with(|g| g.set(true));
+    let (store, clouds, wakes, cache, own) = (Mem::default(), FakeClouds::default(), Wakes::default(), Cache::default(), OwnContainers::default());
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    config.routing.public_repos = vec!["acme/site-public".into(), "acme/docs-public".into()];
+    config.device_keys = vec![(u64::MAX, "dashboard-session-key-1".into())];
+    let status = |plane: &ControlPlane| json(&block_on(plane.handle(get("/status").with_header("authorization", "Bearer dashboard-session-key-1"))));
+    let groups = || clouds.calls.borrow().iter().filter(|c| c.1.ends_with("/generate-jitconfig")).map(|c| serde_json::from_str::<serde_json::Value>(&c.2).unwrap()["runner_group_id"].as_u64()).collect::<Vec<_>>();
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    // Only the repository no group takes is said to wait.
+    assert_eq!(status(&plane)["public_blocked"], serde_json::json!([{ "owner": "acme", "repos": ["acme/docs-public"], "page": "https://github.com/organizations/acme/settings/actions/runner-groups" }]));
+    // acme/site-public's runner registers in group 8; a private repository's in the default group, no group asked.
+    block_on(plane.handle(job_event("queued", 2, "acme/site-public", None)));
+    assert_eq!(job(&store, 2)["state"], "launched", "{}", job(&store, 2));
+    let asked = clouds.calls.borrow().iter().filter(|c| c.1.contains("/runner-groups")).count();
+    block_on(plane.handle(job_event("queued", 9, "acme/app", None)));
+    assert_eq!(job(&store, 9)["state"], "launched", "{}", job(&store, 9));
+    assert_eq!(groups(), vec![Some(8), Some(1)]);
+    assert_eq!(clouds.calls.borrow().iter().filter(|c| c.1.contains("/runner-groups")).count(), asked);
+    // The default group allowing public repositories too: group 8 is still acme/site-public's (named there), and
+    // nothing is said to wait.
+    GROUP_PUBLIC.with(|g| g.set(Some(true)));
+    let cache = Cache::default();
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    assert_eq!(status(&plane)["public_blocked"], serde_json::json!([]));
+    block_on(plane.handle(job_event("queued", 3, "acme/site-public", None)));
+    assert_eq!(groups().last(), Some(&Some(8)));
+    // Without group 8, the default group: every repository may use it.
+    GROUP_SELECTED.with(|g| g.set(false));
+    let cache = Cache::default();
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    block_on(plane.handle(job_event("queued", 4, "acme/site-public", None)));
+    assert_eq!(groups().last(), Some(&Some(1)));
+    GROUP_PUBLIC.with(|g| g.set(None));
+}
+
+#[test]
 fn public_repositories_run_only_when_allowed_and_never_from_forks() {
     let (store, clouds, wakes, cache, own) = (Mem::default(), FakeClouds::default(), Wakes::default(), Cache::default(), OwnContainers::default());
     let mut config = Config::new(PLANE_ID.into());
@@ -2018,9 +2070,9 @@ fn public_repositories_run_only_when_allowed_and_never_from_forks() {
     GROUP_PUBLIC.with(|g| g.set(Some(false)));
     let cache = Cache::default();
     let plane = ControlPlane { store: &store, http: &clouds, clock: &FixedClock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
-    assert_eq!(status(&plane)["public_blocked"], serde_json::json!([{ "owner": "acme", "repos": ["acme/site-public", "acme/docs-public"], "page": "https://github.com/organizations/acme/settings/actions/runner-groups/1" }]));
+    assert_eq!(status(&plane)["public_blocked"], serde_json::json!([{ "owner": "acme", "repos": ["acme/site-public", "acme/docs-public"], "page": "https://github.com/organizations/acme/settings/actions/runner-groups" }]));
     block_on(plane.handle(job_event("queued", 5, "acme/site-public", None)));
-    assert_eq!((job(&store, 5)["state"].as_str(), job(&store, 5)["error"].as_str()), (Some("failed"), Some("acme's runner group does not allow public repositories, so GitHub gives this job to none of your runners: allow them at https://github.com/organizations/acme/settings/actions/runner-groups/1")));
+    assert_eq!((job(&store, 5)["state"].as_str(), job(&store, 5)["error"].as_str()), (Some("failed"), Some("no runner group of acme's both allows public repositories and lets acme/site-public use it, so GitHub gives this job to none of your runners: allow it in one at https://github.com/organizations/acme/settings/actions/runner-groups")));
     assert_eq!(own.0.borrow().iter().filter(|c| c.starts_with("start")).count(), 1);
     // (An App installed nowhere: nothing known, nothing said.)
     let nowhere = With(FakeClouds::default(), |r: &Request, _: &str| r.url.ends_with("/app/installations").then(|| Response::new(200, "application/json", "[]")));
@@ -10641,6 +10693,7 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         a_failing_runner_that_would_not_start_is_started_by_the_next_sweep,
         a_machine_that_fails_to_start_is_tried_again_and_a_job_with_no_place_fails_at_once,
         public_repositories_run_only_when_allowed_and_never_from_forks,
+        a_public_repositorys_runner_registers_in_the_runner_group_that_allows_it_and_a_private_ones_in_the_default_group,
         machines_larger_than_allowed_are_refused_and_on_demand_counts_toward_budgets,
         a_moved_control_plane_forwards_only_signed_events,
         measured_costs_from_the_dashboard_settle_finished_cloudflare_jobs_only,

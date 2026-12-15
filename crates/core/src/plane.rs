@@ -337,9 +337,10 @@ pub struct Cache {
     cache_ready: RefCell<HashMap<String, (bool, u64)>>,
     /// GitHub's keys for its jobs' tokens, and when they were fetched.
     github_keys: RefCell<Option<(serde_json::Value, u64)>>,
-    /// Per organization: whether its default runner group lets public repositories' jobs reach SuperCI's runners,
-    /// and until when that is taken as current.
-    runner_groups: RefCell<HashMap<String, (bool, u64)>>,
+    /// Per public repository (`owner/name`, lowercase; `owner/*` for any of the owner's): the runner group its
+    /// runners register in, None when no group would take its jobs (see `github::public_runner_group`), and until
+    /// when that is taken as current.
+    runner_groups: RefCell<HashMap<String, (Option<u64>, u64)>>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -3185,37 +3186,71 @@ impl<'a> ControlPlane<'a> {
 
     fn owner_of(app: &App) -> Owner { Owner { org: app.owner_is_org, login: app.owner.clone() } }
 
-    /// The organizations with a public repository allowed (Settings) whose default runner group refuses public
-    /// repositories, so that GitHub would give those jobs to none of SuperCI's runners: each with the repositories
-    /// allowed and GitHub's page to change it. None asked of GitHub without a public repository allowed; not known
-    /// (GitHub not answering): not said.
+    /// The organizations with public repositories allowed (Settings) that no runner group of theirs would take, so
+    /// that GitHub would give those jobs to none of SuperCI's runners: each with those repositories and GitHub's page
+    /// of its runner groups. None asked of GitHub without a public repository allowed; not known (GitHub not
+    /// answering): not said.
     async fn public_blocked(&self) -> serde_json::Value {
         let mut out = vec![];
         for app in self.config.apps().filter(|a| a.owner_is_org) {
             let allowed: Vec<&String> = self.config.routing.public_repos.iter().filter(|p| p.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case(&app.owner))).collect();
             if allowed.is_empty() { continue }
             let now = self.clock.now_ms();
-            let token = async {
-                let i = github::installations(self.http, app, now).await?.into_iter().next().ok_or("installed nowhere")?;
-                self.installation_token(app, i.id).await
-            };
-            let known = self.cache.runner_groups.borrow().get(&app.owner).copied().filter(|(_, until)| before(now, *until)).map(|(ok, _)| ok);
-            let reach = match known { Some(ok) => Ok(ok), None => match token.await { Ok(t) => self.public_reach(app, &t).await, Err(e) => Err(e) } };
-            if let Ok(false) = reach { out.push(serde_json::json!({ "owner": app.owner, "repos": allowed, "page": github::default_group_page(&app.owner) })) }
+            // (An installation token only once something is not known already.)
+            let mut token: Option<Result<String>> = None;
+            let mut blocked = vec![];
+            for pattern in allowed {
+                let key = Self::group_key(&app.owner, Self::pattern_repo(pattern));
+                let known = self.cache.runner_groups.borrow().get(&key).copied().filter(|(_, until)| before(now, *until)).map(|(g, _)| g);
+                let group = match known {
+                    Some(g) => Ok(g),
+                    None => {
+                        if token.is_none() {
+                            token = Some(async {
+                                let i = github::installations(self.http, app, now).await?.into_iter().next().ok_or("installed nowhere")?;
+                                self.installation_token(app, i.id).await
+                            }.await);
+                        }
+                        match token.as_ref().unwrap_or(&Err(String::new())) { Ok(t) => self.public_group(app, t, Self::pattern_repo(pattern)).await, Err(e) => Err(e.clone()) }
+                    }
+                };
+                if let Ok(None) = group { blocked.push(pattern) }
+            }
+            if !blocked.is_empty() { out.push(serde_json::json!({ "owner": app.owner, "repos": blocked, "page": github::runner_groups_page(&app.owner) })) }
         }
         serde_json::json!(out)
     }
 
+    /// The repository an allowed public repository's entry names; None for every repository of an owner (`owner/*`).
+    fn pattern_repo(pattern: &str) -> Option<&str> { (!pattern.ends_with('*')).then_some(pattern) }
+
+    fn group_key(owner: &str, repo: Option<&str>) -> String { repo.map(str::to_string).unwrap_or_else(|| format!("{owner}/*")).to_ascii_lowercase() }
+
     /// Whether a public repository's jobs can reach SuperCI's runners for an App's owner: a personal account's always
-    /// (its runners are the repository's own); an organization's as its default runner group says, asked of GitHub at
-    /// most every five minutes.
-    async fn public_reach(&self, app: &App, token: &str) -> Result<bool> {
+    /// (its runners are the repository's own); an organization's when one of its runner groups would take them.
+    async fn public_reach(&self, app: &App, token: &str, repo: &str) -> Result<bool> {
         if !app.owner_is_org { return Ok(true) }
+        Ok(self.public_group(app, token, Some(repo)).await?.is_some())
+    }
+
+    /// The runner group a public repository's runners register in at an organization (see
+    /// `github::public_runner_group`), asked of GitHub at most every five minutes per repository.
+    async fn public_group(&self, app: &App, token: &str, repo: Option<&str>) -> Result<Option<u64>> {
         let now = self.clock.now_ms();
-        if let Some((ok, until)) = self.cache.runner_groups.borrow().get(&app.owner).copied() { if before(now, until) { return Ok(ok) } }
-        let ok = github::default_group_public(self.http, &app.api(), token, &app.owner).await?;
-        self.cache.runner_groups.borrow_mut().insert(app.owner.clone(), (ok, now + 300_000));
-        Ok(ok)
+        let key = Self::group_key(&app.owner, repo);
+        if let Some((group, until)) = self.cache.runner_groups.borrow().get(&key).copied() { if before(now, until) { return Ok(group) } }
+        let group = github::public_runner_group(self.http, &app.api(), token, &app.owner, repo).await?;
+        self.cache.runner_groups.borrow_mut().insert(key, (group, now + 300_000));
+        Ok(group)
+    }
+
+    /// The runner group a job's runner registers in: the default group, unless it is a public repository's job at an
+    /// organization, which GitHub gives only to a group that allows public repositories and that repository (see
+    /// `github::public_runner_group`). Such a group not known (GitHub not answering, or none): the default group,
+    /// where the job waits until one is allowed.
+    pub(crate) async fn runner_group(&self, app: &App, token: &str, repo: &str, public: bool) -> u64 {
+        if !public || !app.owner_is_org { return github::DEFAULT_RUNNER_GROUP }
+        self.public_group(app, token, Some(repo)).await.ok().flatten().unwrap_or(github::DEFAULT_RUNNER_GROUP)
     }
 
     /// Why a job may not use its queue, if so: a fork's run in a queue that takes none, or a run its rules do not take
@@ -4264,10 +4299,10 @@ impl<'a> ControlPlane<'a> {
                 };
                 match outside {
                     // (From the repository itself: run, unless GitHub would give it to none of SuperCI's runners, as
-                    // an organization's runner group that refuses public repositories does; then no machine is
-                    // started for it, and the job says what to change. Not known: run, as before.)
-                    Ok(None) => match self.public_reach(app, token.as_deref().unwrap_or_default()).await {
-                        Ok(false) => Some(format!("{}'s runner group does not allow public repositories, so GitHub gives this job to none of your runners: allow them at {}", app.owner, github::default_group_page(&app.owner))),
+                    // when no runner group of an organization allows public repositories and this one; then no
+                    // machine is started for it, and the job says what to change. Not known: run, as before.)
+                    Ok(None) => match self.public_reach(app, token.as_deref().unwrap_or_default(), &ev.repo).await {
+                        Ok(false) => Some(format!("no runner group of {}'s both allows public repositories and lets {} use it, so GitHub gives this job to none of your runners: allow it in one at {}", app.owner, ev.repo, github::runner_groups_page(&app.owner))),
                         _ => None,
                     },
                     Ok(Some(what)) => Some(format!("{what} in a public repository: not run on your clouds")),
@@ -4844,12 +4879,13 @@ impl<'a> ControlPlane<'a> {
                 if job.machine_id.is_none() && job.runner.as_deref() == Some(name.as_str()) {
                     if let Some(rid) = job.runner_id.take() { let _ = github::delete_runner(self.http, &app.api(), &token, &owner, &job.repo, rid).await; }
                 }
+                let group = self.runner_group(app, &token, &job.repo, job.public).await;
                 // (Still taken, by a registration this control plane no longer knows of: a name of its own.)
-                let (jit, runner_id) = match github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder).await {
+                let (jit, runner_id) = match github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, group, &name, &[&label], folder).await {
                     Err(e) if e.contains("already exists") => {
                         job.runner_suffix = format!("-r{}", self.clock.now_ms() % 100_000);
                         name = format!("{}-{}{}", runner_prefix(self.config.name(), &self.config.plane_id), job.job_id, job.runner_suffix);
-                        github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], folder).await?
+                        github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, group, &name, &[&label], folder).await?
                     }
                     r => r?,
                 };
@@ -5427,7 +5463,8 @@ impl<'a> ControlPlane<'a> {
         let Ok(token) = self.installation_token(app, job.installation_id).await else { return };
         let label = if job.label.is_empty() { self.config.label.clone() } else { job.label.clone() };
         let name = format!("{}-{}{FAILING}", runner_prefix(self.config.name(), &self.config.plane_id), job.job_id);
-        let Ok((jit, runner_id)) = github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, &name, &[&label], "/home/runner/work").await else { return self.fail_later(job, why).await };
+        let group = self.runner_group(app, &token, &job.repo, job.public).await;
+        let Ok((jit, runner_id)) = github::jit_config(self.http, &app.api(), &token, &owner, &job.repo, group, &name, &[&label], "/home/runner/work").await else { return self.fail_later(job, why).await };
         // Known by its name, as a job's runner is: it may take another job with the label (see `failed_by_runner`).
         let _ = self.store.put_until(&format!("runner:{name}"), job.job_id.to_string(), self.clock.now_ms() + RUNNER_KEPT_MS).await;
         // macOS (only a Mac of one's own runs it): what to do, in so many words.

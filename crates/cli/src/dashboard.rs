@@ -1149,14 +1149,15 @@ fn off_spot(j: &serde_json::Value) -> Option<(String, Option<String>)> {
     })
 }
 
-/// On every page, while a public repository is allowed (Settings) whose organization's runner group refuses public
-/// repositories: GitHub would give its jobs to none of the runners, so they would wait. Said before any job comes,
+/// On every page, while a public repository is allowed (Settings) that no runner group of its organization would take
+/// (one that allows public repositories and that repository): GitHub would give its jobs to none of the runners, so
+/// they would wait. Said before any job comes,
 /// with GitHub's page to change it; the control plane asks again every five minutes.
 fn public_blocked_notice(views: &[PlaneView]) -> String {
     let Some(v) = views.get(view::in_use(views)) else { return String::new() };
     v.status.as_ref().and_then(|s| s["public_blocked"].as_array().cloned()).unwrap_or_default().iter().map(|b| {
         let repos: Vec<&str> = b["repos"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
-        format!(r#"<div class="notice warn"><span>Jobs from {} would wait: {}'s runner group does not allow public repositories, so GitHub gives them to none of your runners. Forks' pull requests stay on GitHub's own runners either way.</span><a class="button secondary sm" href="{}" target="_blank" rel="noopener">Allow on GitHub ↗</a></div>"#,
+        format!(r#"<div class="notice warn"><span>Jobs from {} would wait: no runner group of {}'s both allows public repositories and lets them use it, so GitHub gives them to none of your runners. Forks' pull requests stay on GitHub's own runners either way.</span><a class="button secondary sm" href="{}" target="_blank" rel="noopener">Allow on GitHub ↗</a></div>"#,
             esc(&repos.join(", ")), esc(b["owner"].as_str().unwrap_or_default()), esc(b["page"].as_str().unwrap_or_default()))
     }).collect()
 }
@@ -10272,15 +10273,15 @@ mod tests {
         assert!(!in_use.contains("deprecated") && !in_use.contains("upgrade by"), "{in_use}");
     }
 
-    /// A public repository allowed whose organization's runner group refuses public repositories: a line above every
+    /// A public repository allowed that no runner group of its organization would take: a line above every
     /// page, naming the repositories, with GitHub's page; nothing without a control plane, or with nothing blocked.
     #[test]
     fn a_runner_group_refusing_public_repositories_is_said_above_the_pages() {
         let plane = Plane::Modal { workspace: "acme".into(), url: "https://acme--superci-plane-p1.modal.run".into(), plane_id: "p1".into(), label: "superci".into() };
         let view = |blocked: serde_json::Value| PlaneView { plane: plane.clone(), online: true, github: true, installed: true, aws: false, runners: true, gitlab: false, moved_to: None, standby: false,
             version: Some(superci_core::plane::VERSION.into()), status: Some(serde_json::json!({ "public_blocked": blocked })) };
-        let notice = public_blocked_notice(&[view(serde_json::json!([{ "owner": "acme", "repos": ["acme/site", "acme/docs"], "page": "https://github.com/organizations/acme/settings/actions/runner-groups/1" }]))]);
-        assert_eq!(notice, r#"<div class="notice warn"><span>Jobs from acme/site, acme/docs would wait: acme's runner group does not allow public repositories, so GitHub gives them to none of your runners. Forks' pull requests stay on GitHub's own runners either way.</span><a class="button secondary sm" href="https://github.com/organizations/acme/settings/actions/runner-groups/1" target="_blank" rel="noopener">Allow on GitHub ↗</a></div>"#);
+        let notice = public_blocked_notice(&[view(serde_json::json!([{ "owner": "acme", "repos": ["acme/site", "acme/docs"], "page": "https://github.com/organizations/acme/settings/actions/runner-groups" }]))]);
+        assert_eq!(notice, r#"<div class="notice warn"><span>Jobs from acme/site, acme/docs would wait: no runner group of acme's both allows public repositories and lets them use it, so GitHub gives them to none of your runners. Forks' pull requests stay on GitHub's own runners either way.</span><a class="button secondary sm" href="https://github.com/organizations/acme/settings/actions/runner-groups" target="_blank" rel="noopener">Allow on GitHub ↗</a></div>"#);
         assert_eq!(public_blocked_notice(&[view(serde_json::json!([]))]), "");
         assert_eq!(public_blocked_notice(&[]), "");
     }

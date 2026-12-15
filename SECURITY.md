@@ -79,7 +79,10 @@ Supported: the latest release. Control planes are updated from the dashboard (Co
 
 - **Public repositories:** their jobs are refused unless the repository is allowed in the dashboard (Settings →
   Limits). Even then, runs from a fork's pull request and `pull_request_target` runs are refused. On organizations,
-  GitHub's default runner group also keeps runners away from public repositories.
+  GitHub gives a public repository's jobs only to runners in a runner group that allows public repositories and
+  that repository. An allowed public repository's runners register in such a group, one that names the repository
+  before one open to every repository; every other runner registers in the default group, which GitHub keeps away
+  from public repositories unless you allow them there.
 - **Machine size:** a label asking for more than 32 CPUs (or 8 GB of memory per allowed CPU) is refused. The limit
   can be changed in the dashboard.
 - **Jobs at once:** as many as the AWS account or Modal workspace allows, and 20 on Cloudflare, unless set otherwise. Monthly budgets per provider count estimated spend,

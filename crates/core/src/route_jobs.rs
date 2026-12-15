@@ -196,7 +196,8 @@ impl<'a> ControlPlane<'a> {
         let taken: Result<()> = async {
             let token = self.installation_token(app, r.installation_id).await?;
             let name = format!("{}-route-{}", runner_prefix(self.config.name(), &self.config.plane_id), r.job_id);
-            let (jit, runner_id) = github::jit_config(self.http, &app.api(), &token, &owner, &r.repo, &name, &[&r.label], "/home/runner/work").await?;
+            let group = self.runner_group(app, &token, &r.repo, r.public).await;
+            let (jit, runner_id) = github::jit_config(self.http, &app.api(), &token, &owner, &r.repo, group, &name, &[&r.label], "/home/runner/work").await?;
             r.runner_id = Some(runner_id);
             self.route_step(&mut r, "registered");
             self.route_take(&jit, &mut r, app, &token).await
