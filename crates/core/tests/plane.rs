@@ -816,6 +816,90 @@ fn a_machine_that_never_begins_its_job_is_tried_again_then_the_job_fails() {
     assert_eq!((starts(), job(&store, 7)["state"].as_str(), job(&store, 7)["error"].as_str()), (3, Some("failed"), Some("Cloudflare did not start a machine for it, three times")));
 }
 
+/// GitHub as it answers with job 7 at `status` ("waiting": held for an environment's approval), and each runner of ours
+/// online and idle.
+fn github_saying<'a>(status: &'a std::cell::Cell<&'static str>) -> impl Fn(&Request, &str) -> Option<Response> + 'a {
+    move |r: &Request, _: &str| {
+        if r.method != "GET" { return None }
+        if r.url == "https://api.github.com/repos/acme/app/actions/jobs/7" { return Some(Response::new(200, "application/json", serde_json::json!({ "id": 7, "status": status.get(), "runner_name": null }).to_string())) }
+        let id = r.url.strip_prefix("https://api.github.com/orgs/acme/actions/runners/")?.parse::<u64>().ok()?;
+        Some(Response::new(200, "application/json", serde_json::json!({ "id": id, "status": "online", "busy": false }).to_string()))
+    }
+}
+
+const HELD_BY_GITHUB: &str = "waiting: GitHub holds this job back from every runner (an environment's required reviewers or wait timer, say); a machine is started once GitHub queues it";
+
+#[test]
+fn a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_github_queues_it() {
+    let status = std::cell::Cell::new("waiting");
+    let clouds = With(FakeClouds::default(), github_saying(&status));
+    let (store, wakes, cache, own) = (Mem::default(), Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    block_on(plane.handle(webhook("queued", None)));
+    let starts = || own.0.borrow().iter().filter(|c| c.starts_with("start")).count();
+    let stops = || own.0.borrow().iter().filter(|c| c.starts_with("stop")).count();
+    // Its machine is up, and GitHub holds the job for its environment's approval: no runner can take it. The machine is
+    // ended and the job waits with none, said as GitHub's hold; not failed, and not a machine that did not start.
+    clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    let held = job(&store, 7);
+    assert_eq!((starts(), stops(), held["state"].as_str(), held["held_by_github"].as_bool(), held["retries"].as_u64()), (1, 1, Some("waiting"), Some(true), Some(0)), "{held}");
+    assert_eq!(held["error"], HELD_BY_GITHUB);
+    assert!(clouds.0.calls.borrow().iter().any(|c| c.0 == "DELETE" && c.1 == "https://api.github.com/orgs/acme/actions/runners/5"), "its runner withdrawn");
+    // An approval can take hours: no machine meanwhile, however often the sweep comes by.
+    for _ in 0..3 {
+        clock.0.set(clock.0.get() + 30 * 60_000);
+        block_on(plane.alarm()).unwrap();
+        assert_eq!((starts(), job(&store, 7)["state"].as_str()), (1, Some("waiting")));
+    }
+    // Approved: GitHub queues the job, and the next sweep starts a machine for it.
+    status.set("queued");
+    clock.0.set(clock.0.get() + 60_000);
+    block_on(plane.alarm()).unwrap();
+    let again = job(&store, 7);
+    assert_eq!((starts(), again["state"].as_str(), again.get("held_by_github")), (2, Some("launched"), None), "{again}");
+}
+
+#[test]
+fn a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine() {
+    let status = std::cell::Cell::new("waiting");
+    let clouds = With(FakeClouds::default(), github_saying(&status));
+    let (store, wakes, cache, own) = (Mem::default(), Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    let starts = || own.0.borrow().iter().filter(|c| c.starts_with("start")).count();
+    block_on(plane.handle(webhook("queued", None)));
+    clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    assert_eq!(job(&store, 7)["held_by_github"].as_bool(), Some(true));
+    // Approved: GitHub sends the job's queued event again. The job is held no more, and the sweep is woken to start it
+    // (the event starts nothing itself: the sweep starts every job that waits, so two never start a machine for it).
+    status.set("queued");
+    block_on(plane.handle(webhook("queued", None)));
+    assert_eq!((starts(), job(&store, 7)["state"].as_str(), job(&store, 7).get("held_by_github"), wakes.0.borrow().last()), (1, Some("waiting"), None, Some(&1_000)));
+    clock.0.set(clock.0.get() + 1_000);
+    block_on(plane.alarm()).unwrap();
+    assert_eq!((starts(), job(&store, 7)["state"].as_str()), (2, Some("launched")));
+
+    // Job 7 run again on a new machine, held again; then refused, and its completed event lost: GitHub says it
+    // completed, and it ends at the next sweep with no machine started.
+    let held = || { status.set("waiting"); clock.0.set(clock.0.get() + 61_000); block_on(plane.alarm()).unwrap(); };
+    held();
+    assert_eq!(job(&store, 7)["held_by_github"].as_bool(), Some(true));
+    status.set("completed");
+    clock.0.set(clock.0.get() + 60_000);
+    block_on(plane.alarm()).unwrap();
+    let ended = job(&store, 7);
+    assert_eq!((starts(), ended["state"].as_str(), ended["began"].as_bool(), ended.get("held_by_github")), (2, Some("cancelled"), Some(true), None), "{ended}");
+}
+
 /// GitHub as it answers while its Actions hand out no jobs: job 7 still queued, and each runner of ours online and idle
 /// while `online` holds (else offline: its machine never came up).
 fn github_holding(online: &std::cell::Cell<bool>) -> impl Fn(&Request, &str) -> Option<Response> + '_ {
@@ -9776,6 +9860,8 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         a_cloudflare_control_plane_starts_containers_itself,
         a_machine_that_never_begins_its_job_is_tried_again_then_the_job_fails,
         a_machine_whose_runner_waits_while_github_keeps_its_job_queued_is_ended_and_the_job_held_then_given_one_again,
+        a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_github_queues_it,
+        a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine,
         a_job_whose_machine_never_starts_while_github_cannot_be_asked_fails_here_alone,
         a_start_cut_off_midway_is_placed_again_by_the_sweep,
         a_runner_that_takes_a_job_whose_machine_failed_leaves_its_own_job_a_new_machine,
