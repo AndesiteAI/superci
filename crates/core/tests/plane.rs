@@ -874,6 +874,40 @@ fn a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_githu
 }
 
 #[test]
+fn a_held_jobs_machine_given_to_another_job_while_its_runner_was_taken_back_is_left_to_it() {
+    let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
+    let store = Mem::default();
+    let said = github_saying(&status, &busy);
+    // As GitHub takes job 7's runner back, a runner event that came meanwhile has given job 7's machine to another job
+    // and started another machine for job 7 (see `started`).
+    let replacement = format!("superci-{PLANE_ID}-7-b1");
+    let clouds = With(FakeClouds::default(), |r: &Request, body: &str| {
+        if r.method == "DELETE" && r.url.ends_with("/actions/runners/5") {
+            let mut kept = store.0.borrow_mut();
+            let mut seven: serde_json::Value = serde_json::from_str(&kept["job:7"]).unwrap();
+            let rev = seven["rev"].as_u64().unwrap_or(0) + 1;
+            (seven["state"], seven["machine_id"], seven["runner"], seven["runner_id"], seven["rev"]) = ("launching".into(), replacement.clone().into(), replacement.clone().into(), 6.into(), rev.into());
+            kept.insert("job:7".into(), seven.to_string());
+        }
+        said(r, body)
+    });
+    let (wakes, cache, own) = (Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = MovingClock(std::cell::Cell::new(1_790_000_000_000));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    block_on(plane.handle(webhook("queued", None)));
+    clock.0.set(clock.0.get() + 61_000);
+    block_on(plane.alarm()).unwrap();
+    // The sweep listed job 7 on its first machine. The record names the new machine now: it is kept, nothing is
+    // stopped, and the job is not put on hold over it.
+    let seven = job(&store, 7);
+    assert_eq!((seven["state"].as_str(), seven["machine_id"].as_str(), seven.get("held_by_github")), (Some("launching"), Some(replacement.as_str()), None), "{seven}");
+    assert_eq!(own.0.borrow().iter().filter(|c| c.starts_with("stop")).count(), 0, "{:?}", own.0.borrow());
+}
+
+#[test]
 fn a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine() {
     let (status, busy) = (std::cell::Cell::new("waiting"), std::cell::Cell::new(false));
     let clouds = With(FakeClouds::default(), github_saying(&status, &busy));
@@ -9872,6 +9906,7 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         a_machine_whose_runner_waits_while_github_keeps_its_job_queued_is_ended_and_the_job_held_then_given_one_again,
         a_job_github_holds_for_approval_waits_with_no_machine_and_gets_one_once_github_queues_it,
         a_job_github_held_is_woken_by_its_queued_event_and_one_ended_meanwhile_gets_no_machine,
+        a_held_jobs_machine_given_to_another_job_while_its_runner_was_taken_back_is_left_to_it,
         a_job_whose_machine_never_starts_while_github_cannot_be_asked_fails_here_alone,
         a_start_cut_off_midway_is_placed_again_by_the_sweep,
         a_runner_that_takes_a_job_whose_machine_failed_leaves_its_own_job_a_new_machine,

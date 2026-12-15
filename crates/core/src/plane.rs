@@ -6785,6 +6785,14 @@ impl<'a> ControlPlane<'a> {
                             (Some(_), None) => false,
                         };
                         if !taken_back { active += 1; continue }
+                        // The record as it stands now, not as the sweep listed it: a runner event may have given this
+                        // machine to another job and started another for this one meanwhile (see `started`). That one
+                        // is the job's machine then, and nothing here is ended or cleared. (With its runner taken back,
+                        // GitHub hands this machine nothing more.)
+                        match get_json::<Job>(self.store, &key).await? {
+                            Some(fresh) if fresh.state == j.state && fresh.machine_id == j.machine_id && fresh.runner == j.runner => j = fresh,
+                            _ => { active += 1; continue }
+                        }
                         self.stop_machine(&plane_url, &j).await;
                         j.held_by_github = true;
                         self.unplace(&key, &mut j, "GitHub holds this job back from every runner (an environment's required reviewers or wait timer, say); a machine is started once GitHub queues it").await?;
