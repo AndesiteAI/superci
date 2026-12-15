@@ -1,26 +1,20 @@
-//! Label rows at the control plane: the labels of this CI's that jobs use, noticed as their jobs come, and the
-//! `SUPERCI` variable each job's `runs-on` line reads, written when what it should say changes. A job whose label has
-//! a key there runs on the vendor's machine GitHub gives it; one without keeps its `superci/…` label and is SuperCI's.
+//! Label rows at the control plane: runner services' machines (Blacksmith, GitHub's own, …), reached by their labels.
+//! A job on SuperCI's label whose first row with room for it is a runner service's is carried there: the repository's
+//! carrier (`superci.yml`, see `CARRIER_YML`) is started on the service's label and runs the job's own runner.
 //! Each vendor's free minutes are counted from GitHub's own job events, per organization (each has its own free
 //! amount), and a vendor is given jobs only while what is left covers the jobs it runs now.
 //! (A submodule of `plane`: it uses the control plane's own.)
 
-use std::collections::{BTreeMap, HashMap};
-
 use super::*;
 use crate::vendors::{self, Machine, Vendor};
 
-/// A label noticed on a job (`label-seen:<label>`: when first).
-pub(super) const LABEL_SEEN: &str = "label-seen:";
-/// The map last written for an owner (`label-map:<owner>`), so it is written only when it changes.
+/// What 0.22.0 kept of each repository's `SUPERCI` variable it wrote (`label-map:<owner/name>`), how many jobs one could
+/// not hold, and the repositories seen: the variables are deleted (see `forget_label_maps`), then these.
 pub(super) const LABEL_MAP: &str = "label-map:";
-/// A repository seen running one of SuperCI's labels (`label-repo:<owner>:<owner/name>`, lowercase): it reads `SUPERCI`.
+const LABEL_FULL: &str = "label-full:";
 const LABEL_REPO: &str = "label-repo:";
-/// Where an owner's map was last written (`label-scope:<owner>`): the repositories the organization's variable lists,
-/// and those with a variable of their own (GitHub Free's private ones; a person's).
-const LABEL_SCOPE: &str = "label-scope:";
-/// The variable's name.
-pub const VARIABLE: &str = "SUPERCI";
+/// The variable 0.22.0 wrote.
+const VARIABLE: &str = "SUPERCI";
 /// A vendor's job that ended, in the month it ended (`vendor-used:<owner>:<vendor>:<YYYY-MM>:<job id>`): the vendor's
 /// free minutes it used, by its rule. One per job, however often GitHub tells of it.
 const VENDOR_USED: &str = "vendor-used:";
@@ -44,26 +38,24 @@ const VENDOR_APPS: &str = "vendor-apps:";
 /// How long a live record is kept without news (a job GitHub never told the end of).
 const LIVE_KEPT_MS: u64 = 2 * 86_400_000;
 
-/// The branch the carrier is on, alone (an orphan: nothing of the repository's code), and its file.
-pub const CARRIER_BRANCH: &str = "superci";
+/// The carrier workflow on each participating branch.
 pub const CARRIER_FILE: &str = "superci.yml";
 /// A carrier's runner configuration, kept for it (`carrier:<nonce>`) until it asks with GitHub's token, half an hour.
 const CARRIER: &str = "carrier:";
-const CARRIER_KEPT_MS: u64 = 30 * 60_000;
+pub(super) const CARRIER_KEPT_MS: u64 = 30 * 60_000;
 
 /// The carrier: a job of the repository's own on a vendor's label, started by the control plane (`workflow_dispatch`),
-/// that runs a run from a computer's job there. It asks the control plane for that job's runner configuration with
+/// that runs one of SuperCI's jobs there (one of the repository's own, or a run from a computer's). It asks the control plane for that job's runner configuration with
 /// GitHub's token for itself (bound to this file on this branch), then starts the vendor's own GitHub runner with it,
-/// without its own tokens (the carried job cannot reach them), and ends with the job.
-pub const CARRIER_YML: &str = r#"# SuperCI's carrier (superci.dev/docs/runs-from-a-computer): runs a job started from a computer on the machine
-# a vendor gives this job. Written by `superci repositories update`; this branch holds nothing else.
+/// without its own tokens (the carried job cannot reach them), and ends with the job. In a queue with rules, the
+/// runner checks the job GitHub gives it first, as SuperCI's own machines' do (`aws::check_hook`). A runner GitHub
+/// gives no job within 10 minutes (another runner took it) ends.
+pub const CARRIER_YML: &str = r#"# SuperCI's carrier runs one job on a provider's machine (superci.dev/docs/runner-services).
+# Commit this file on the default branch and each branch that uses the carrier. SuperCI's control plane sends the
+# script that runs the job, so the file stays the same across SuperCI's releases.
 name: SuperCI
-run-name: ${{ inputs.workflow || 'SuperCI carrier' }}
-# (Its push runs nothing: GitHub starts a workflow by hand only once it knows it, and it knows one that lives on a
-# branch of its own from that branch's first push.)
+run-name: Carrier · ${{ inputs.workflow || 'SuperCI' }} · ${{ inputs.job }}
 on:
-  push:
-    branches: [superci]
   workflow_dispatch:
     inputs:
       runner: { required: true }
@@ -75,12 +67,11 @@ permissions:
   id-token: write
 jobs:
   carry:
-    if: github.event_name == 'workflow_dispatch'
     name: ${{ inputs.job }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     steps:
-      - name: Carry the job
+      - name: Run the assigned job on this machine
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -88,65 +79,142 @@ jobs:
           NONCE: ${{ inputs.nonce }}
         run: |
           set -euo pipefail
-          if [ -z "${SUPERCI_CLEAN:-}" ]; then
-            id=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=superci" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
-            jit=$(curl -fsS -X POST -H 'content-type: application/json' "$PLANE/carrier" -d "{\"token\":\"$id\",\"nonce\":\"$NONCE\"}" | sed -n 's/.*"jit":"\([^"]*\)".*/\1/p')
-            # (Again without this job's own tokens: no process of the carried job keeps them.)
-            exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u GITHUB_TOKEN SUPERCI_CLEAN=1 JIT="$jit" bash -e "$0"
-          fi
-          exe=$(ps -axo args= | grep -o -m1 '/[^ ]*/bin/Runner.Listener' | head -1 || true)
-          [ -z "$exe" ] && exe=$(ls -d /home/runner/actions-runner/cached/bin/Runner.Listener /home/runner/actions-runner/bin/Runner.Listener 2>/dev/null | head -1 || true)
-          root=$([ -n "$exe" ] && dirname "$(dirname "$exe")" || true)
-          # (Outside the work folder: the carried job's runner works in /home/runner/work and empties its _temp, this
-          # job's $RUNNER_TEMP on GitHub's image, as it starts.)
-          dest="$HOME/.superci-carried/$GITHUB_RUN_ID"; log="$dest.log"
-          mkdir -p "$dest"
-          # (That work folder, made where the machine's own user may not: Celesto's.)
-          mkdir -p /home/runner/work 2>/dev/null || { sudo -n mkdir -p /home/runner/work && sudo -n chown "$(id -u):$(id -g)" /home/runner/work; }
-          # (A runner without its own .NET, one that leans on the machine's, cannot run a job on its own: the release's
-          # whole runner is fetched instead.)
-          if [ -n "$root" ] && [ -x "$root/run.sh" ] && [ -e "$root/bin/System.IO.FileSystem.DriveInfo.dll" ]; then
-            # The whole runner, as it lies (GitHub's own machines keep its parts in versioned folders beside `bin`;
-            # its .env keeps the vendor's hooks and cache), without its registration, logs or work.
-            (cd "$root" && tar -cf - --exclude=./_work --exclude=./_diag --exclude=./.runner --exclude='./.credentials*' .) | tar -xf - -C "$dest"
-          else
-            v=$(curl -fsSI https://github.com/actions/runner/releases/latest | tr -d '\r' | sed -n 's|^[Ll]ocation: .*/tag/v||p')
-            os=$([ "$RUNNER_OS" = macOS ] && echo osx || echo linux); arch=$([ "$RUNNER_ARCH" = ARM64 ] && echo arm64 || echo x64)
-            curl -fsSL "https://github.com/actions/runner/releases/download/v$v/actions-runner-$os-$arch-$v.tar.gz" | tar -xz -C "$dest"
-          fi
-          cd "$dest"
-          ./run.sh --jitconfig "$JIT" 2>&1 | tee "$log" | sed -u 's/^/  /'
-          grep -qs "Listening for Jobs" "$log" || { echo "The carried job's runner never connected to the control plane"; exit 1; }
-      - name: Carry the job (Windows)
+          echo "Requesting a GitHub identity token for this carrier."
+          id=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=superci" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+          echo "Requesting a one-job runner from SuperCI."
+          script="$RUNNER_TEMP/superci-carrier.sh"
+          curl -fsS -X POST -H 'content-type: application/json' -o "$script" "$PLANE/carrier" -d "{\"token\":\"$id\",\"nonce\":\"$NONCE\",\"carrier\":2}"
+          # (A control plane from before 0.23.7 answers the configuration's parts, not a script.)
+          if [ "$(head -c 1 "$script")" = "{" ]; then echo "Update SuperCI's control plane (superci planes update): it sent no carrier script."; exit 1; fi
+          # (Run without this job's own tokens: no process of the carried job keeps them.)
+          exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_RUNTIME_TOKEN -u GITHUB_TOKEN bash -e "$script"
+      - name: Run the assigned job on this machine (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           PLANE: ${{ inputs.plane }}
           NONCE: ${{ inputs.nonce }}
         run: |
+          Write-Host "Requesting a GitHub identity token for this carrier."
           $id = (Invoke-RestMethod -Headers @{ Authorization = "bearer $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN" } "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=superci").value
-          $jit = (Invoke-RestMethod -Method Post -ContentType 'application/json' -Body (@{ token = $id; nonce = $env:NONCE } | ConvertTo-Json) "$env:PLANE/carrier").jit
+          Write-Host "Requesting a one-job runner from SuperCI."
+          $script = Join-Path $env:RUNNER_TEMP 'superci-carrier.ps1'
+          Invoke-WebRequest -UseBasicParsing -Method Post -ContentType 'application/json' -Body (@{ token = $id; nonce = $env:NONCE; carrier = 2 } | ConvertTo-Json) "$env:PLANE/carrier" -OutFile $script
+          if ((Get-Content -Raw $script).StartsWith('{')) { Write-Host "Update SuperCI's control plane (superci planes update): it sent no carrier script."; exit 1 }
+          # (Run without this job's own tokens: no process of the carried job keeps them.)
           foreach ($n in 'ACTIONS_ID_TOKEN_REQUEST_TOKEN','ACTIONS_ID_TOKEN_REQUEST_URL','ACTIONS_RUNTIME_TOKEN','GITHUB_TOKEN') { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
-          $exe = (Get-Process Runner.Listener -ErrorAction SilentlyContinue | Select-Object -First 1).Path
-          $root = if ($exe) { Split-Path (Split-Path $exe) } else { $null }
-          $dest = Join-Path $env:RUNNER_TEMP 'carried'
-          if ($root -and (Test-Path (Join-Path $root 'run.cmd'))) {
-            New-Item -ItemType Directory -Force $dest | Out-Null
-            Copy-Item -Recurse -Force (Join-Path $root '*') $dest
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $dest '.runner'),(Join-Path $dest '.credentials*'),(Join-Path $dest '_diag'),(Join-Path $dest '_work')
-          } else {
-            $v = (Invoke-RestMethod https://api.github.com/repos/actions/runner/releases/latest).tag_name.Substring(1)
-            $zip = Join-Path $env:RUNNER_TEMP 'runner.zip'
-            Invoke-WebRequest "https://github.com/actions/runner/releases/download/v$v/actions-runner-win-x64-$v.zip" -OutFile $zip
-            Expand-Archive $zip $dest
-          }
-          Set-Location $dest; & .\run.cmd --jitconfig $jit
+          & $script
+          exit 0
 "#;
 
-/// Whether GitHub's token is a carrier's of this repository: for SuperCI, from its `superci.yml` on its own branch.
-pub fn carrier_claims(c: &serde_json::Value, repo: &str) -> bool {
-    let workflow = format!("{}/.github/workflows/{CARRIER_FILE}@refs/heads/{CARRIER_BRANCH}", repo.to_ascii_lowercase());
-    c["iss"] == "https://token.actions.githubusercontent.com" && c["aud"] == AUDIENCE && c["workflow_ref"].as_str().is_some_and(|w| w.to_ascii_lowercase() == workflow)
+/// What a carrier's runner configuration is run with on Linux and macOS (`bash -e`, `JIT` and `CHECK` set before it),
+/// sent by the control plane with the configuration (`carrier_config`), so that a fix to it needs no new `superci.yml`.
+/// The carried job's runner copied from the machine's own (or GitHub's release fetched), its check of the job GitHub
+/// gives it hooked in, a runner GitHub gives no job within 10 minutes (another runner took it) ended.
+pub const CARRIER_SH: &str = r#"echo "Preparing the runner on this machine."
+exe=$(ps -axo args= | grep -o -m1 '/[^ ]*/bin/Runner.Listener' | head -1 || true)
+[ -z "$exe" ] && exe=$(ls -d /home/runner/actions-runner/cached/bin/Runner.Listener /home/runner/actions-runner/bin/Runner.Listener 2>/dev/null | head -1 || true)
+root=$([ -n "$exe" ] && dirname "$(dirname "$exe")" || true)
+# (Outside the work folder: the carried job's runner works in /home/runner/work and empties its _temp, this
+# job's $RUNNER_TEMP on GitHub's image, as it starts.)
+dest="$HOME/.superci-carried/$GITHUB_RUN_ID"; log="$dest.log"
+mkdir -p "$dest"
+# (That work folder, made where the machine's own user may not: Celesto's.)
+mkdir -p /home/runner/work 2>/dev/null || { sudo -n mkdir -p /home/runner/work && sudo -n chown "$(id -u):$(id -g)" /home/runner/work; }
+# (A runner without its own .NET, one that leans on the machine's, cannot run a job on its own: the release's
+# whole runner is fetched instead.)
+# The whole runner, as it lies (GitHub's own machines keep its parts in versioned folders beside `bin`; its
+# .env keeps the vendor's hooks and cache), without its registration, logs or work, nor this copy (Blacksmith's
+# runner may be the home folder itself, where the copy goes). (Read-only folders in it,
+# as Blacksmith's may have: GNU tar sets a folder's mode once what is in it is written. A copy that still
+# fails: the release's runner instead.)
+late=$(tar --version 2>/dev/null | grep -q GNU && echo --delay-directory-restore || true)
+if [ -n "$root" ] && [ -x "$root/run.sh" ] && [ -e "$root/bin/System.IO.FileSystem.DriveInfo.dll" ] \
+  && (cd "$root" && tar -cf - --exclude=./_work --exclude=./_diag --exclude=./.runner --exclude='./.credentials*' --exclude=./.superci-carried --exclude='./.superci-carried.*' .) | tar -xf - $late -C "$dest"; then
+  :
+else
+  chmod -R u+w "$dest" 2>/dev/null || true; rm -rf "$dest"; mkdir -p "$dest"
+  v=$(curl -fsSI https://github.com/actions/runner/releases/latest | tr -d '\r' | sed -n 's|^[Ll]ocation: .*/tag/v||p')
+  os=$([ "$RUNNER_OS" = macOS ] && echo osx || echo linux); arch=$([ "$RUNNER_ARCH" = ARM64 ] && echo arm64 || echo x64)
+  curl -fsSL "https://github.com/actions/runner/releases/download/v$v/actions-runner-$os-$arch-$v.tar.gz" | tar -xz -C "$dest"
+fi
+cd "$dest"
+# (In a queue with rules: the job GitHub gives the runner is checked before its steps, then the service's
+# own hook, if it has one.)
+if [ -n "$CHECK" ]; then
+  printf %s "$CHECK" | base64 -d > "$dest/superci-check.sh"
+  was=$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' .env 2>/dev/null | tail -1)
+  printf '#!/bin/bash\n"%s" || exit 1\n%s\n' "$dest/superci-check.sh" "${was:+exec \"$was\"}" > "$dest/superci-started.sh"
+  chmod 755 "$dest/superci-check.sh" "$dest/superci-started.sh"
+  { grep -v '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' .env 2>/dev/null || true; echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$dest/superci-started.sh"; } > .env.new && mv .env.new .env
+fi
+# (Given no job in 10 minutes, another runner took it: this one ends.)
+( for i in $(seq 120); do sleep 5; grep -qs "Running job" "$log" && exit 0; done; echo "No job came in 10 minutes" >> "$log"; pkill -f "$dest/bin/Runner" ) >/dev/null 2>&1 &
+echo "Waiting for GitHub to assign one job to this machine. Provider time includes this wait."
+echo "Follow the job named after 'Running job' in the original workflow at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions"
+echo "This carrier runs the assigned job on the same machine. Its steps and result appear in the original workflow." >> "$GITHUB_STEP_SUMMARY" || true
+SECONDS=0
+(
+  while sleep 60 >/dev/null 2>&1; do
+    if grep -qs "Running job:" "$log"; then
+      echo "Runner active for ${SECONDS}s. Follow the original workflow for step logs."
+    else
+      echo "Still waiting for GitHub to assign a job after ${SECONDS}s."
+    fi
+  done
+) &
+progress=$!
+trap 'kill "$progress" 2>/dev/null || true' EXIT
+# (A runner whose job GitHub gave to another one is taken back by SuperCI and stops: not a failure.)
+./run.sh --jitconfig "$JIT" 2>&1 | tee "$log" | sed -u 's/^/  /' || true
+echo "Runner active for ${SECONDS}s including assignment and execution." >> "$GITHUB_STEP_SUMMARY" || true
+# GitHub can assign any waiting job with the requested label.
+sed -n 's/^.*Running job: /    /p' "$log" | head -1 >> "$GITHUB_STEP_SUMMARY" || true
+grep -qs "Listening for Jobs" "$log" || { echo "The carried job's runner never connected to the control plane"; exit 1; }
+grep -qs "Running job:" "$log" || { echo "No job came: GitHub gave it to another runner, so this carrier ended." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+"#;
+
+/// The same on Windows (PowerShell, `$jit` and `$check` set before it).
+pub const CARRIER_PS1: &str = r#"Write-Host "Preparing the runner on this machine."
+$exe = (Get-Process Runner.Listener -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+$root = if ($exe) { Split-Path (Split-Path $exe) } else { $null }
+$dest = Join-Path $env:RUNNER_TEMP 'carried'
+if ($root -and (Test-Path (Join-Path $root 'run.cmd'))) {
+  New-Item -ItemType Directory -Force $dest | Out-Null
+  Copy-Item -Recurse -Force (Join-Path $root '*') $dest
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $dest '.runner'),(Join-Path $dest '.credentials*'),(Join-Path $dest '_diag'),(Join-Path $dest '_work')
+} else {
+  $v = (Invoke-RestMethod https://api.github.com/repos/actions/runner/releases/latest).tag_name.Substring(1)
+  $zip = Join-Path $env:RUNNER_TEMP 'runner.zip'
+  Invoke-WebRequest "https://github.com/actions/runner/releases/download/v$v/actions-runner-win-x64-$v.zip" -OutFile $zip
+  Expand-Archive $zip $dest
+}
+if ($check) {
+  $check = Join-Path $dest 'superci-check.ps1'
+  [IO.File]::WriteAllText($check, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($check)))
+  $env:ACTIONS_RUNNER_HOOK_JOB_STARTED = $check
+}
+Write-Host "Waiting for GitHub to assign one job to this machine. Provider time includes this wait."
+Write-Host "Follow the job named after 'Running job' at $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions"
+Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "This carrier runs the assigned job on the same machine. Its steps and result appear in the original workflow." -ErrorAction SilentlyContinue
+$elapsed = [Diagnostics.Stopwatch]::StartNew()
+Set-Location $dest
+& .\run.cmd --jitconfig $jit 2>&1 | ForEach-Object {
+  Write-Host "  $_"
+  if ($_ -match 'Running job: (.+)') {
+    Write-Host "GitHub assigned this job after $([int]$elapsed.Elapsed.TotalSeconds)s."
+    Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "    $($Matches[1])" -ErrorAction SilentlyContinue
+  }
+}
+# (A runner whose job GitHub gave to another one is taken back by SuperCI and stops: not a failure.)
+exit 0
+"#;
+
+/// The repository name is case-insensitive. The workflow path and Git branch must match exactly.
+pub fn carrier_claims(c: &serde_json::Value, repo: &str, branch: &str) -> bool {
+    let suffix = format!("/.github/workflows/{CARRIER_FILE}@refs/heads/{branch}");
+    c["iss"] == "https://token.actions.githubusercontent.com" && c["aud"] == AUDIENCE
+        && c["workflow_ref"].as_str().and_then(|w| w.strip_suffix(&suffix)).is_some_and(|r| r.eq_ignore_ascii_case(repo))
 }
 
 /// Each of these awaited in turn, their outputs in order.
@@ -168,22 +236,10 @@ struct Live { queued_ms: u64, #[serde(default)] started_ms: Option<u64>, factor:
 pub struct Usage { pub used: f64, pub running: f64, pub stalled: bool, pub usd: f64, pub running_usd: f64 }
 
 impl<'a> ControlPlane<'a> {
-    /// A job of this CI's queued: its label kept, and the map written again when the label is new. Never holds the
-    /// job up: what fails is noted (a permission refused shows on the dashboard) and tried again with the next label.
-    pub(super) async fn notice_label(&self, ev: &github::JobEvent, app: &App) {
-        if !self.label_rows_on() { return }
-        // (A new label, or a repository not seen before: written again.)
-        let now = crate::io::json(&self.clock.now_ms());
-        let label = self.store.put_if_absent(&format!("{LABEL_SEEN}{}", ev.label), now.clone()).await;
-        let repo = self.store.put_if_absent(&format!("{LABEL_REPO}{}:{}", app.owner.to_ascii_lowercase(), ev.repo.to_ascii_lowercase()), now).await;
-        if !(label.unwrap_or(false) || repo.unwrap_or(false)) { return }
-        let _ = self.write_label_map(app, ev.installation_id).await;
-    }
-
     /// A `workflow_job` event on a vendor's label (one of GitHub's own on a private repository: public ones are free):
     /// counted as the vendor counts it. The month it ended takes its minutes, rounded up per job.
     pub(super) async fn count_vendor_job(&self, payload: &serde_json::Value) {
-        if !self.label_rows_live().await { return }
+        if !self.label_rows_on() { return }
         let job = &payload["workflow_job"];
         let labels: Vec<&str> = job["labels"].as_array().into_iter().flatten().filter_map(|l| l.as_str()).collect();
         let Some((v, m)) = labels.iter().find_map(|l| vendors::of_label(l)) else { return };
@@ -252,50 +308,90 @@ impl<'a> ControlPlane<'a> {
         Ok(vendors::room(v, plan, u.used, u.running, u.stalled, free_only, budget, past, u.running_usd))
     }
 
-    /// The vendor's row a run from a computer's job goes to: the first row of its queue, when that is a vendor's with
-    /// its machine and room (one that refuses carried jobs passed over). None: SuperCI's own rows take it. Refused,
-    /// saying how, when its repository has no carrier.
-    pub(super) async fn carrier_row(&self, queue: &Queue, spec: &Spec, repo: &str) -> Result<Option<(&'static Vendor, &'static Machine)>> {
-        if !self.label_rows_on() { return Ok(None) }
+    /// How many of a repository's owner's jobs a vendor has queued or running, as GitHub told of them: for its row's
+    /// jobs at once when route jobs send it jobs (no job of SuperCI's own is kept for those).
+    pub(super) async fn vendor_running(&self, repo: &str, v: &Vendor) -> Result<u32> {
         let owner = repo.split('/').next().unwrap_or_default().to_ascii_lowercase();
-        let plan = self.store.get(&format!("{VENDOR_PLAN}{owner}")).await?.unwrap_or_else(|| "free".into());
-        for w in &queue.order {
-            let Some(v) = vendors::vendor(w) else { return Ok(None) };
-            let Some(m) = v.machine(spec, false).filter(|_| v.carrier) else { continue };
-            if !self.has_room(&owner, &plan, v).await? { continue }
-            if !self.config.routing.carriers.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
-                return Err(format!("{} is first in the order for its machine, and {repo} has no carrier for runs from a computer: `superci repositories update` in its checkout sets it up (once), or `superci runs create --runners=api` runs it on SuperCI's own runners", v.name))
-            }
-            return Ok(Some((v, m)))
-        }
-        Ok(None)
+        Ok(self.store.list(&format!("{VENDOR_LIVE}{owner}:{}:", v.word)).await?.len() as u32)
     }
 
-    /// A run from a computer's job carried to a vendor's machine: its runner's configuration kept for the carrier, and
-    /// the carrier started at GitHub on the vendor's label (the repository's `superci.yml`, on its own branch).
-    pub(super) async fn carry(&self, plane_url: &str, job: &mut Job, v: &Vendor, m: &Machine) -> Result<()> {
-        let owner = job.repo.split('/').next().unwrap_or_default().to_string();
+    /// Whether a runner service may be given one of a repository's jobs now (see `has_room`), by its owner's plan as
+    /// GitHub last said it (none read: Free's).
+    pub(super) async fn vendor_has_room(&self, repo: &str, v: &Vendor) -> Result<bool> {
+        let owner = repo.split('/').next().unwrap_or_default().to_ascii_lowercase();
+        let plan = self.store.get(&format!("{VENDOR_PLAN}{owner}")).await?.unwrap_or_else(|| "free".into());
+        self.has_room(&owner, &plan, v).await
+    }
+
+    /// A job carried to a runner service's machine: its runner's configuration (`jit`, and the check of the job GitHub
+    /// gives it, in a queue with rules) kept for the carrier, and the carrier started at GitHub on the service's label
+    /// (the repository's `superci.yml`, on its own branch).
+    /// The App of a repository's owner, and a token of its installation there.
+    pub(super) async fn app_for(&self, repo: &str) -> Result<(&App, String)> {
+        let owner = repo.split('/').next().unwrap_or_default().to_string();
         let app = self.config.apps().find(|a| a.owner.eq_ignore_ascii_case(&owner)).ok_or(format!("no GitHub App of {owner}'s here to start its carrier with"))?;
+        let installation = github::installations(self.http, app, self.clock.now_ms()).await?.into_iter().find(|i| i.account.eq_ignore_ascii_case(&owner)).ok_or(format!("the App is not installed on {owner}"))?;
+        Ok((app, self.installation_token(app, installation.id).await?))
+    }
+
+    /// `GET /github/default-branch?repo=OWNER/NAME`: the branch the dashboard's link commits the carrier on (GitHub's
+    /// new-file page takes a branch's name, not `HEAD`).
+    pub(super) async fn default_branch(&self, url: &url::Url) -> Result<Response> {
+        let repo = url.query_pairs().find(|(k, _)| k == "repo").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        let (app, gh) = self.app_for(&repo).await?;
+        let branch = github::repository(self.http, &app.api(), &gh, &repo).await?["default_branch"].as_str().unwrap_or("main").to_string();
+        Ok(Response::json(&serde_json::json!({ "branch": branch })))
+    }
+
+    pub(super) async fn carry(&self, plane_url: &str, job: &mut Job, jit: &str, v: &Vendor, m: &Machine) -> Result<()> {
+        let (app, gh) = self.app_for(&job.repo).await?;
         let now = self.clock.now_ms();
-        let installation = github::installations(self.http, app, now).await?.into_iter().find(|i| i.account.eq_ignore_ascii_case(&owner)).ok_or(format!("the App is not installed on {owner}"))?;
-        let gh = self.installation_token(app, installation.id).await?;
-        let name = format!("{}-{}{}", runner_prefix(self.config.name(), &self.config.plane_id), job.job_id, job.runner_suffix);
-        let jit = self.hand_local(plane_url, job, &name).await?;
-        let nonce = crate::crypto::random_token(24);
-        self.store.put_until(&format!("{CARRIER}{nonce}"), serde_json::json!({ "jit": jit, "repo": job.repo, "job": job.job_id }).to_string(), now + CARRIER_KEPT_MS).await?;
-        let workflow = get_json::<serde_json::Value>(self.store, &format!("run:{}", job.run_id)).await?.and_then(|r| r["path"].as_str().map(str::to_string)).unwrap_or_default();
-        let inputs = serde_json::json!({ "runner": m.label, "plane": plane_url, "nonce": nonce, "workflow": workflow, "job": job.name });
-        github::dispatch(self.http, &app.api(), &gh, &job.repo, CARRIER_FILE, CARRIER_BRANCH, inputs).await
-            .map_err(|e| if e.contains(": 404 ") { format!("{}'s carrier is not there (its branch {CARRIER_BRANCH}): `superci repositories update` in its checkout puts it back", job.repo) } else { e })?;
-        (job.cloud, job.state, job.error, job.launched_ms) = (v.word.to_string(), "launched".into(), None, Some(now));
-        self.keep(&job_key(job), &*job).await
+        // (A run from a computer's job alone: a CI job reaches a runner service through a route job.) Its branch, as the
+        // run says it, and the parent an unpushed branch may use.
+        let run = get_json::<serde_json::Value>(self.store, &format!("run:{}", job.run_id)).await?.unwrap_or_default();
+        let mut branch = run["ref"].as_str().and_then(|r| r.strip_prefix("refs/heads/")).filter(|b| !b.is_empty()).map(str::to_owned).ok_or("A carrier needs a branch")?;
+        let mut parent = run["carrier_parent"].as_str().map(str::to_owned);
+        let name = job.name.clone();
+        let repository = github::repository(self.http, &app.api(), &gh, &job.repo).await;
+        loop {
+            let nonce = crate::crypto::random_token(24);
+            let key = format!("{CARRIER}{nonce}");
+            let inputs = serde_json::json!({ "runner": m.label, "plane": plane_url, "nonce": nonce, "workflow": format!("SuperCI: {}", job.workflow), "job": name });
+            self.store.put_until(&key, serde_json::json!({ "jit": jit, "repo": job.repo, "branch": branch, "job": job.job_id, "os": m.os }).to_string(), now + CARRIER_KEPT_MS).await?;
+            let error = match github::dispatch(self.http, &app.api(), &gh, &job.repo, CARRIER_FILE, &branch, inputs).await {
+                Ok(id) => { job.carrier_run_id = id; break }
+                Err(error) => error,
+            };
+            self.store.delete(&key).await?;
+            // Only a missing ref permits a local run to use its parent. A missing workflow on an existing branch
+            // must pass the job to the next row. Never issue a second dispatch after an uncertain network result.
+            if error.contains(": 422 ") && error.contains("No ref found for: ") {
+                if let Some(base) = parent.take() { branch = base; continue }
+            }
+            if error.contains(": 404 ") || error.contains(": 422 ") {
+                return Err(format!("{} needs .github/workflows/{CARRIER_FILE} on {branch} and its default branch. Run `superci repositories update` and commit the file.", job.repo))
+            }
+            return Err(error)
+        }
+        (job.cloud, job.state, job.error, job.launched_ms, job.machine_type) = (v.word.to_string(), "launched".into(), None, Some(now), Some(m.label.to_string()));
+        // What it costs: nothing on GitHub's own machines for a public repository (GitHub counts none of its minutes),
+        // nor within the vendor's free minutes this month (as used and running now); else the vendor's price.
+        let owner = job.repo.split('/').next().unwrap_or_default().to_ascii_lowercase();
+        let plan = self.store.get(&format!("{VENDOR_PLAN}{owner}")).await?;
+        let u = self.vendor_usage(&owner, v).await?;
+        let public = repository.as_ref().is_ok_and(|r| r["private"] == false);
+        let free = (v.word == "github" && public) || vendors::minutes_left(v, plan.as_deref().unwrap_or("free"), u.used + u.running).is_some_and(|left| left > 0.0);
+        job.usd_per_hour = Some(if free { 0.0 } else { m.usd_min * 60.0 });
+        Ok(())
     }
 
     /// `POST /carrier`: a carrier's job asks for the runner configuration kept for it, with GitHub's token for itself.
-    /// Given once, to a token GitHub signed for the same repository's `superci.yml` on its branch `superci`.
+    /// Given once, to a token GitHub signed for the same repository's `superci.yml` on the dispatched branch: as the
+    /// script that runs it there (`CARRIER_SH`, `CARRIER_PS1` on Windows) to a carrier that says its version
+    /// (`carrier: 2`), else (a `superci.yml` from before 0.23.7, which holds the script itself) as its parts.
     pub(super) async fn carrier_config(&self, req: &Request) -> Result<Response> {
         #[derive(Deserialize)]
-        struct Asked { token: String, nonce: String }
+        struct Asked { token: String, nonce: String, #[serde(default)] carrier: u32 }
         let Ok(a) = serde_json::from_slice::<Asked>(&req.body) else { return Ok(Response::text(400, "a token and a nonce")) };
         let key = format!("{CARRIER}{}", a.nonce);
         let Some(kept) = get_json::<serde_json::Value>(self.store, &key).await? else { return Ok(nothing_here()) };
@@ -305,123 +401,105 @@ impl<'a> ControlPlane<'a> {
         let Some(kid) = kid else { return Ok(Response::text(401, "not GitHub's token")) };
         let now = self.clock.now_ms();
         let keys = self.github_keys(&kid, now).await?;
-        let repo = kept["repo"].as_str().unwrap_or_default();
-        if !crate::crypto::verify_rs256_jwt(&a.token, &keys, now / 1000).is_ok_and(|c| carrier_claims(&c, repo)) { return Ok(Response::text(401, "not this repository's carrier")) }
+        // Only pre-upgrade, in-flight nonces may lack a branch. No new dispatch uses this default.
+        let (repo, branch) = (kept["repo"].as_str().unwrap_or_default(), kept["branch"].as_str().unwrap_or("superci"));
+        if !crate::crypto::verify_rs256_jwt(&a.token, &keys, now / 1000).is_ok_and(|c| carrier_claims(&c, repo, branch)) { return Ok(Response::text(401, "not this repository's carrier")) }
         self.store.delete(&key).await?;
-        Ok(Response::json(&serde_json::json!({ "jit": kept["jit"] })))
+        if a.carrier < 2 { return Ok(Response::json(&serde_json::json!({ "jit": kept["jit"], "check": kept["check"] }))) }
+        let (jit, check) = (kept["jit"].as_str().unwrap_or_default(), kept["check"].as_str().unwrap_or_default());
+        // (Quoted as each shell reads a literal, though both are base64.)
+        Ok(Response::text(200, &match kept["os"].as_str() {
+            Some("windows") => { let q = |v: &str| format!("'{}'", v.replace('\'', "''")); format!("Remove-Item -Force -LiteralPath $PSCommandPath\n$jit = {}\n$check = {}\n{CARRIER_PS1}", q(jit), q(check)) }
+            _ => { let q = |v: &str| format!("'{}'", v.replace('\'', r"'\''")); format!("rm -f \"$0\"\nexport JIT={} CHECK={}\n{CARRIER_SH}", q(jit), q(check)) }
+        }))
     }
 
     /// Whether a queue has a label row (a vendor's word) among its runners: until one has, nothing here runs.
-    /// Label rows on, or a map written while they were that still sends a label somewhere: a runner service taken out
-    /// or removed keeps its jobs counted, and the maps written again (empty), until no map names one.
-    pub(super) async fn label_rows_live(&self) -> bool {
-        self.label_rows_on() || self.store.list(LABEL_MAP).await.is_ok_and(|maps| maps.iter().any(|(_, m)| m.as_str() != "{}"))
-    }
-
     pub(super) fn label_rows_on(&self) -> bool { self.config.queues().iter().any(|q| q.order.iter().any(|w| vendors::vendor(w).is_some())) }
 
-    /// Every owner's map decided and written again when it changed (from the sweep: a vendor taken out of the order,
-    /// moved, out of room, a new month).
-    pub(super) async fn refresh_label_maps(&self) -> Result<()> {
-        if !self.label_rows_live().await { return Ok(()) }
+    /// What label rows read of each organization, at most once an hour while one is in an order (from the sweep): its
+    /// plan, GitHub's own minutes used and which runner services' Apps it has. Each needs the App's Organization
+    /// administration (read), which is the organization's to give: without it, the plan is taken as Free's.
+    /// (And the `SUPERCI` variables 0.22.0 wrote, deleted once.)
+    pub(super) async fn refresh_label_rows(&self) -> Result<()> {
+        let old = !self.store.list(LABEL_MAP).await?.is_empty();
+        if !self.label_rows_on() && !old { return Ok(()) }
+        let now = self.clock.now_ms();
         for app in self.config.apps() {
-            for i in github::installations(self.http, app, self.clock.now_ms()).await? { let _ = self.write_label_map(app, i.id).await; }
+            for i in github::installations(self.http, app, now).await? {
+                if old { let _ = self.forget_label_maps(app, i.id).await; }
+                if !self.label_rows_on() || !app.owner_is_org { continue }
+                let owner = app.owner.to_ascii_lowercase();
+                // (Once an hour; every five minutes while GitHub's own minutes are within a fifth of the plan's, so
+                // that its billing, hours late at worst, is not what lets them run out; and at once on a new version.)
+                let every = if self.github_minutes_near_end(&owner).await { 300_000 } else { 3_600_000 };
+                let key = format!("vendor-read:{owner}");
+                let last: Option<(u64, String)> = get_json(self.store, &key).await?;
+                if last.is_some_and(|(at, version)| version == crate::plane::VERSION && now.saturating_sub(at) < every) { continue }
+                put_json(self.store, &key, &(now, crate::plane::VERSION)).await?;
+                let token = self.installation_token(app, i.id).await?;
+                let api = app.api();
+                if let Ok(Some(plan)) = github::org_plan(self.http, &api, &token, &app.owner).await { self.store.put(&format!("{VENDOR_PLAN}{owner}"), plan).await? }
+                let _ = self.read_github_billing(&api, &token, &app.owner).await;
+                let _ = self.read_vendor_apps(&api, &token, &app.owner).await;
+            }
         }
+        // (When each was read, as 0.23.2 and before kept it: a key an hour.)
+        for (k, _) in self.store.list("vendor-read:").await? { if k.matches(':').count() > 1 { self.store.delete(&k).await? } }
+        // (What 0.22.0 kept: gone, its variables deleted where they could be.)
+        for prefix in [LABEL_MAP, LABEL_FULL, LABEL_REPO] { for (k, _) in self.store.list(prefix).await? { self.store.delete(&k).await? } }
         Ok(())
     }
 
-    /// The labels' map, decided anew, and written where the owner's private repositories read it when it changed: as
-    /// the organization's variable, or (GitHub Free, a personal account: organization variables never reach private
-    /// repositories there) as each private repository's.
-    pub(super) async fn write_label_map(&self, app: &App, installation_id: u64) -> Result<()> {
-        let token = self.installation_token(app, installation_id).await?;
-        let api = app.api();
-        let plan = if app.owner_is_org {
-            let plan = github::org_plan(self.http, &api, &token, &app.owner).await;
-            self.note_permission("github", "organization_administration", &plan).await;
-            plan.ok().flatten()
-        } else { None };
-        if app.owner_is_org { let _ = self.read_github_billing(&api, &token, &app.owner).await; let _ = self.read_vendor_apps(&api, &token, &app.owner).await; }
-        if let Some(p) = &plan { let _ = self.store.put(&format!("{VENDOR_PLAN}{}", app.owner.to_ascii_lowercase()), p.clone()).await; }
-        let value = vendors::map_value(&self.label_map(&app.owner, plan.as_deref().unwrap_or("free")).await?);
-        let key = format!("{LABEL_MAP}{}", app.owner);
-        // Where: the repositories that use SuperCI and the installation sees. One organization variable lists them
-        // where GitHub lets it reach them (paid plans: all; GitHub Free: the public ones); the others (GitHub Free's
-        // private repositories, a person's) each have their own.
-        let used = self.used_repos(&app.owner).await?;
-        let seen = github::installation_repos(self.http, &api, &token).await?;
-        let here: Vec<&(String, u64, bool)> = seen.iter().filter(|(name, ..)| used.iter().any(|u| u.eq_ignore_ascii_case(name))).collect();
-        let paid = plan.as_deref().is_some_and(|p| p != "free");
-        let listed: Vec<&(String, u64, bool)> = here.iter().copied().filter(|(_, _, private)| app.owner_is_org && (paid || !private)).collect();
-        let own: Vec<String> = here.iter().filter(|r| !listed.contains(r)).map(|(name, ..)| name.clone()).collect();
-        let scope = serde_json::json!({ "listed": listed.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(), "own": own });
-        let was_scope: Option<serde_json::Value> = get_json(self.store, &format!("{LABEL_SCOPE}{}", app.owner)).await?;
-        // (Nothing changed, or nothing to say and nothing said before: nothing written.)
-        let was = self.store.get(&key).await?;
-        if was.as_deref() == Some(value.as_str()) && was_scope.as_ref() == Some(&scope) { return Ok(()) }
-        if was.is_none() && value == "{}" { return Ok(()) }
-        let mut written = Ok(());
-        if app.owner_is_org && (!listed.is_empty() || was_scope.as_ref().is_some_and(|s| s["listed"].as_array().is_some_and(|l| !l.is_empty()))) {
-            written = github::set_variable(self.http, &api, &token, &format!("orgs/{}", app.owner), VARIABLE, &value, &listed.iter().map(|(_, id, _)| *id).collect::<Vec<_>>()).await;
-        }
-        for repo in &own {
-            if written.is_err() { break }
-            written = github::set_variable(self.http, &api, &token, &format!("repos/{repo}"), VARIABLE, &value, &[]).await;
-        }
-        // (A repository no longer using SuperCI, or now on the organization's list: its own variable deleted.)
-        // (One the installation no longer sees but still in use: left, it cannot be reached.)
-        let gone: Vec<String> = was_scope.as_ref().and_then(|s| s["own"].as_array().cloned()).unwrap_or_default().iter().filter_map(|r| r.as_str().map(str::to_string))
-            .filter(|r| !own.contains(r) && (!used.iter().any(|u| u.eq_ignore_ascii_case(r)) || listed.iter().any(|(n, ..)| n == r))).collect();
-        for repo in &gone {
-            if written.is_err() { break }
-            written = github::delete_variable(self.http, &api, &token, &format!("repos/{repo}"), VARIABLE).await;
-        }
-        self.note_permission("github", "actions_variables", &written).await;
-        written?;
-        put_json(self.store, &format!("{LABEL_SCOPE}{}", app.owner), &scope).await?;
-        self.store.put(&key, value).await
+    /// Whether GitHub's row is in an order and its included minutes for an organization are within a fifth of the end
+    /// (as used minutes stand now: counted, or billed).
+    async fn github_minutes_near_end(&self, owner: &str) -> bool {
+        let v = vendors::vendor("github").expect("GitHub's row is among the runner services");
+        if !self.config.queues().iter().any(|q| q.order.iter().any(|w| w == v.word)) { return false }
+        let plan = self.store.get(&format!("{VENDOR_PLAN}{owner}")).await.ok().flatten();
+        let plan = plan.as_deref().unwrap_or("free");
+        let used = self.vendor_usage(owner, v).await.map(|u| u.used).unwrap_or_default();
+        let (all, left) = (vendors::minutes_left(v, plan, 0.0), vendors::minutes_left(v, plan, used));
+        all.zip(left).is_some_and(|(all, left)| left < all / 5.0)
     }
 
-    /// The repositories of an owner that read `SUPERCI`: seen running SuperCI's labels, or set to (`route_repos`),
-    /// less those taken out (`route_repos_out`); lowercase, sorted.
-    pub(super) async fn used_repos(&self, owner: &str) -> Result<Vec<String>> {
-        let owner = owner.to_ascii_lowercase();
-        let prefix = format!("{LABEL_REPO}{owner}:");
-        let routing = &self.config.routing;
-        let mut repos: Vec<String> = self.store.list(&prefix).await?.into_iter().map(|(k, _)| k[prefix.len()..].to_string())
-            .chain(routing.route_repos.iter().map(|r| r.to_ascii_lowercase()).filter(|r| r.split('/').next() == Some(owner.as_str())))
-            .filter(|r| !routing.route_repos_out.iter().any(|o| o.eq_ignore_ascii_case(r))).collect();
-        repos.sort();
-        repos.dedup();
-        Ok(repos)
+    /// Leaving: each repository's variable written by 0.22.0, of those the installation sees, deleted; how many.
+    pub(super) async fn forget_label_maps(&self, app: &App, installation_id: u64) -> Result<usize> {
+        let kept = self.store.list(LABEL_MAP).await?;
+        if kept.is_empty() { return Ok(0) }
+        let token = self.installation_token(app, installation_id).await?;
+        let api = app.api();
+        let seen = github::installation_repos(self.http, &api, &token).await?;
+        let mut deleted = 0;
+        let reached: Vec<String> = kept.into_iter().map(|(key, _)| key).filter(|key| seen.iter().any(|(name, ..)| name.eq_ignore_ascii_case(&key[LABEL_MAP.len()..]))).collect();
+        for key in reached {
+            let repo = &key[LABEL_MAP.len()..];
+            github::delete_variable(self.http, &api, &token, &format!("repos/{repo}"), VARIABLE).await?;
+            self.store.delete(&key).await?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// GitHub's own Actions minutes this month as its billing has them (Linux one each, Windows two, macOS ten, as its
-    /// included minutes count them), kept for `vendor_usage`: read at most once an hour, only while GitHub's row is in
-    /// an order.
+    /// included minutes count them), kept for `vendor_usage`: only while GitHub's row is in an order.
     async fn read_github_billing(&self, api: &str, token: &str, owner: &str) -> Result<()> {
         if !self.config.queues().iter().any(|q| q.order.iter().any(|w| w == "github")) { return Ok(()) }
         let now = self.clock.now_ms();
-        let hour = format!("vendor-billed-read:{}:{}", owner.to_ascii_lowercase(), now / 3_600_000);
-        if !self.store.put_if_absent(&hour, now.to_string()).await? { return Ok(()) }
         let (y, m, _) = civil((now / 86_400_000) as i64);
         let usage = github::billing_minutes(self.http, api, token, owner, y, m).await;
-        self.note_permission("github", "organization_administration", &usage).await;
         put_json(self.store, &format!("{VENDOR_BILLED}{}:{}", owner.to_ascii_lowercase(), month_of(now)), &usage?).await
     }
 
-    /// Which vendors' Apps the organization has installed, kept for the setup check: read at most once an hour.
+    /// Which vendors' Apps the organization has installed, kept for the setup check.
     async fn read_vendor_apps(&self, api: &str, token: &str, owner: &str) -> Result<()> {
-        let now = self.clock.now_ms();
         let owner = owner.to_ascii_lowercase();
-        if !self.store.put_if_absent(&format!("vendor-apps-read:{owner}:{}", now / 3_600_000), now.to_string()).await? { return Ok(()) }
         let apps = github::org_apps(self.http, api, token, &owner).await;
-        self.note_permission("github", "organization_administration", &apps).await;
         put_json(self.store, &format!("{VENDOR_APPS}{owner}"), &apps?).await
     }
 
-    /// How label rows stand, for the dashboard and `superci runners list`: per owner, its plan, where the variable is
-    /// and what it says, and each vendor in an order with its minutes (used, left, running), whether its App is
+    /// How label rows stand, for the dashboard and `superci runners list`: per owner, its plan (none: not read, taken
+    /// as Free's), and each vendor in an order with its minutes (used, left, running), whether its App is
     /// installed (None: not known, a personal account or no permission) and whether its jobs stall. None: no label row.
     pub(super) async fn label_rows_status(&self) -> serde_json::Value {
         if !self.label_rows_on() { return serde_json::Value::Null }
@@ -439,36 +517,9 @@ impl<'a> ControlPlane<'a> {
                     "usd": u.usd, "past_usd": vendors::past_free_usd(v, plan.as_deref().unwrap_or("free"), u.used, u.usd),
                     "app": v.app.map(|(slug, _)| format!("{}/apps/{slug}", github::web_base(app.host.as_deref()))), "free": v.free_words() })
             })).await;
-            owners.push(serde_json::json!({ "owner": app.owner, "plan": plan, "variable": if plan.as_deref().is_some_and(|p| p != "free") { "organization" } else { "repositories" },
-                "map": self.store.get(&format!("{LABEL_MAP}{}", app.owner)).await.ok().flatten().and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok()), "vendors": each, "month": month_of(self.clock.now_ms()),
-                // (The repositories that read it, each said as seen running SuperCI's labels or added.)
-                "repos": self.used_repos(&app.owner).await.unwrap_or_default().iter().map(|r| serde_json::json!({ "repo": r, "added": self.config.routing.route_repos.iter().any(|x| x.eq_ignore_ascii_case(r)) })).collect::<Vec<_>>() }));
+            owners.push(serde_json::json!({ "owner": app.owner, "plan": plan, "vendors": each, "month": month_of(self.clock.now_ms()) }));
         }
         serde_json::json!({ "owners": owners })
-    }
-
-    /// Each label noticed to the vendor label it stands for now for an owner (see `vendors::decide`): its queue's
-    /// rows, in order, each vendor while it has room. A queue with rules (who may use it, pinned repositories) keeps
-    /// its jobs: a vendor's machine would run any job with the label.
-    async fn label_map(&self, owner: &str, plan: &str) -> Result<BTreeMap<String, String>> {
-        let mut seen: Vec<String> = self.store.list(LABEL_SEEN).await?.into_iter().map(|(k, _)| k.trim_start_matches(LABEL_SEEN).to_string()).collect();
-        seen.extend(self.config.routing.route_labels.iter().cloned());
-        seen.sort();
-        seen.dedup();
-        let rows = vendors::VENDORS.iter().filter(|v| self.config.queues().iter().any(|q| q.order.iter().any(|w| w == v.word)));
-        let room: HashMap<&str, bool> = in_turn(rows.map(|v| async move { self.has_room(owner, plan, v).await.map(|r| (v.word, r)) })).await.into_iter().collect::<Result<_>>()?;
-        // (Blacksmith and GitHub bill past their free amount and are kept to it by the count above; the others stop
-        // by themselves, or once their jobs stall.)
-        let has = |v: &Vendor| room.get(v.word).copied().unwrap_or(false);
-        let mut map = BTreeMap::new();
-        for label in seen {
-            let Some(Ok(spec)) = self.config.parse(&label) else { continue };
-            let Ok(queue) = self.config.queue_for(spec.queue.as_deref()) else { continue };
-            if queue.allow.has_rules() || !queue.pins.is_empty() { continue }
-            let order: Vec<&str> = queue.order.iter().map(String::as_str).collect();
-            map.extend(vendors::decide(&order, &[(label, self.config.machine_for(&spec))], false, &has));
-        }
-        Ok(map)
     }
 }
 
@@ -480,12 +531,15 @@ mod tests {
     fn only_a_carriers_token_of_the_same_repository_is_taken() {
         let c = |iss: &str, aud: &str, w: &str| serde_json::json!({ "iss": iss, "aud": aud, "workflow_ref": w });
         let (gh, ours) = ("https://token.actions.githubusercontent.com", "acme/app/.github/workflows/superci.yml@refs/heads/superci");
-        assert!(carrier_claims(&c(gh, "superci", ours), "Acme/App"));
-        assert!(!carrier_claims(&c("https://elsewhere", "superci", ours), "acme/app"));
-        assert!(!carrier_claims(&c(gh, "sts.amazonaws.com", ours), "acme/app"));
-        assert!(!carrier_claims(&c(gh, "superci", "acme/app/.github/workflows/superci.yml@refs/heads/main"), "acme/app"));
-        assert!(!carrier_claims(&c(gh, "superci", ours), "acme/other"));
-        assert!(!carrier_claims(&serde_json::json!({ "iss": gh, "aud": "superci" }), "acme/app"));
+        assert!(carrier_claims(&c(gh, "superci", ours), "Acme/App", "superci"));
+        assert!(!carrier_claims(&c("https://elsewhere", "superci", ours), "acme/app", "superci"));
+        assert!(!carrier_claims(&c(gh, "sts.amazonaws.com", ours), "acme/app", "superci"));
+        // (Only from the branch it was started on: its default branch's, where it was started there.)
+        let main = "acme/app/.github/workflows/superci.yml@refs/heads/main";
+        assert!(!carrier_claims(&c(gh, "superci", main), "acme/app", "superci") && carrier_claims(&c(gh, "superci", main), "acme/app", "main"));
+        assert!(!carrier_claims(&c(gh, "superci", ours), "acme/app", "SuperCI"));
+        assert!(!carrier_claims(&c(gh, "superci", ours), "acme/other", "superci"));
+        assert!(!carrier_claims(&serde_json::json!({ "iss": gh, "aud": "superci" }), "acme/app", "superci"));
         assert_eq!(month_of(1_790_000_000_000), "2026-09");
         assert_eq!(futures::executor::block_on(in_turn(Vec::<std::future::Ready<u8>>::new())), Vec::<u8>::new());
         assert_eq!(futures::executor::block_on(in_turn([1, 2].map(std::future::ready))), [1, 2]);
@@ -496,10 +550,22 @@ mod tests {
         let ask = CARRIER_YML.find("/carrier").unwrap();
         let drop = CARRIER_YML.find("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN").unwrap();
         assert!(ask < drop && CARRIER_YML.contains("audience=superci") && CARRIER_YML.contains("id-token: write") && CARRIER_YML.contains("runs-on: ${{ inputs.runner }}"));
-        // (Known to GitHub from its branch's first push, which runs nothing: it can be started by hand from then on.)
-        assert!(CARRIER_YML.contains("push:\n    branches: [superci]") && CARRIER_YML.contains("if: github.event_name == 'workflow_dispatch'"));
-        // The whole runner copied (GitHub's own machines keep its parts in versioned folders), its own output read.
-        assert!(CARRIER_YML.contains(r#"[ -e "$root/bin/System.IO.FileSystem.DriveInfo.dll" ]"#) && CARRIER_YML.contains("tar -cf - --exclude=./_work") && CARRIER_YML.contains(r#"grep -qs "Listening for Jobs" "$log""#) && CARRIER_YML.contains(r#"dest="$HOME/.superci-carried/$GITHUB_RUN_ID""#) && !CARRIER_YML.contains("$RUNNER_TEMP/carried") && CARRIER_YML.contains("sudo -n mkdir -p /home/runner/work"));
+        assert!(!CARRIER_YML.contains("  push:") && CARRIER_YML.contains("  workflow_dispatch:"));
+        // A stub: it says its version and runs what the control plane sends, without its own tokens, on each OS.
+        assert!(CARRIER_YML.matches(r#"\"carrier\":2"#).count() == 1 && CARRIER_YML.contains("carrier = 2") && CARRIER_YML.contains(r#"GITHUB_TOKEN bash -e "$script""#) && CARRIER_YML.contains("& $script"));
+        assert!(CARRIER_YML.find("'GITHUB_TOKEN') { Remove-Item").unwrap() < CARRIER_YML.find("& $script").unwrap());
+        assert!(CARRIER_YML.lines().count() < 60 && !CARRIER_YML.contains("Runner.Listener"));
+        assert_eq!(CARRIER_YML.matches("it sent no carrier script").count(), 2, "an older control plane's answer is said, not run");
+        for phase in ["Requesting a GitHub identity token", "Requesting a one-job runner"] { assert_eq!(CARRIER_YML.matches(phase).count(), 2) }
+        assert_eq!(CARRIER_YML, include_str!("../../../.github/workflows/superci.yml"));
         assert!(crate::workflow::parse(CARRIER_YML).is_ok());
+        // What it runs: the whole runner copied (GitHub's own machines keep its parts in versioned folders), its own
+        // output read; a carrier whose job went to another runner ends green (its runner, taken back, stops).
+        assert!(CARRIER_SH.contains("Still waiting for GitHub") && CARRIER_SH.contains("on the same machine") && CARRIER_PS1.contains("on the same machine"));
+        assert!(CARRIER_SH.contains(r#"sed -u 's/^/  /' || true"#) && CARRIER_SH.contains("No job came: GitHub gave it to another runner") && CARRIER_PS1.trim_end().ends_with("exit 0"));
+        assert!(CARRIER_SH.contains(r#"[ -e "$root/bin/System.IO.FileSystem.DriveInfo.dll" ]"#) && CARRIER_SH.contains("tar -cf - --exclude=./_work") && CARRIER_SH.contains(r#"grep -qs "Listening for Jobs" "$log""#) && CARRIER_SH.contains(r#"dest="$HOME/.superci-carried/$GITHUB_RUN_ID""#) && !CARRIER_SH.contains("$RUNNER_TEMP/carried") && CARRIER_SH.contains("sudo -n mkdir -p /home/runner/work")
+            && CARRIER_SH.contains(r#"tar -xf - $late -C "$dest"; then"#) && CARRIER_SH.contains("echo --delay-directory-restore")
+            && CARRIER_SH.contains("--exclude=./.superci-carried --exclude='./.superci-carried.*' ."));
+        assert!(CARRIER_SH.contains("Preparing the runner on this machine") && CARRIER_PS1.contains("Preparing the runner on this machine") && CARRIER_PS1.contains("--jitconfig $jit") && CARRIER_PS1.contains("if ($check)"));
     }
 }

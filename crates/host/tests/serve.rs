@@ -70,10 +70,11 @@ fn with_computers() -> Served {
 }
 
 /// A stand-in for a job's VM (`SUPERCI_HOST_VM`): it keeps the work it is given beside itself (`<it>.<name>.work`),
-/// and runs until `<it>.<name>.done` is there, or for ever.
+/// and runs until `<it>.<name>.done` is there (then says in its folder that its job used at most 2 GB, as a VM's init
+/// does), or for ever.
 fn vm(dir: &std::path::Path, ends: bool) -> String {
     let at = dir.join(if ends { "vm" } else { "forever" });
-    let wait = if ends { r#"while [ ! -e "$0.$1.done" ]; do sleep 0.05; done"# } else { "while :; do sleep 0.05; done" };
+    let wait = if ends { r#"while [ ! -e "$0.$1.done" ]; do sleep 0.05; done; echo 2048 > "$2/peak_mb""# } else { "while :; do sleep 0.05; done" };
     std::fs::write(&at, format!("#!/bin/sh\ncat > \"$0.$1.work\"\n{wait}\n")).unwrap();
     #[cfg(unix)] std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     at.display().to_string()
@@ -94,11 +95,16 @@ fn each_job_runs_in_a_vm_of_its_own_taken_from_the_control_plane_and_ended_when_
         while served.store.under("host:").first().is_none_or(|(_, h)| h["room"]["jobs"] != 2) { assert!(std::time::Instant::now() < end, "no room said"); std::thread::sleep(std::time::Duration::from_millis(20)) }
     };
     room_for_two();
-    let room = &served.store.under("host:")[0].1["room"];
-    assert!(room["job_cpus"] == 1 && room["job_memory_mb"] == 4096 && room["job_disk_gb"] == 60, "{room}");
+    let host = &served.store.under("host:")[0].1;
+    let room = &host["room"];
+    // Jobs share half the machine's memory. On a small runner that can be less than the requested 4 GB.
+    let available = host["machine"]["memory_mb"].as_u64().unwrap() / 2;
+    assert_eq!(room["memory_mb"], available);
+    assert!(room["job_cpus"] == 1 && room["job_memory_mb"] == available.min(4096) && room["job_disk_gb"] == 60, "{room}");
 
     // A job: its VM started with its runner's config; it ends, and the computer is told to end its VM.
-    let (id, q) = served.github.queue("build", "superci", served.now_ms());
+    let label = if cfg!(target_arch = "aarch64") { "superci/arch=arm64" } else { "superci" };
+    let (id, q) = served.github.queue("build", label, served.now_ms());
     served.webhook(q);
     let started = line_seen(&rx, "started.", &served);
     let name = started.trim_start_matches("Job ").trim_end_matches(" started.").to_string();
@@ -124,12 +130,14 @@ fn each_job_runs_in_a_vm_of_its_own_taken_from_the_control_plane_and_ended_when_
     // Another, whose VM ends by itself (once the computer says its room is back: a job placed before waits for the
     // next sweep).
     room_for_two();
-    let (id, q) = served.github.queue("lint", "superci", served.now_ms());
+    let (id, q) = served.github.queue("lint", label, served.now_ms());
     served.webhook(q);
     let name = line_seen(&rx, "started.", &served).trim_start_matches("Job ").trim_end_matches(" started.").to_string();
     std::fs::write(format!("{program}.{name}.done"), "").unwrap();
     assert_eq!(line_with(&rx, "ended."), format!("Job {name} ended."));
-    let _ = id;
+    // The most memory it used, as its VM said: told its CI, kept with the job.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while served.store.under("peak:") != vec![(format!("peak:{id}"), serde_json::json!(2048))] { assert!(std::time::Instant::now() < end, "no peak kept: {:?}", served.store.under("peak:")); std::thread::sleep(std::time::Duration::from_millis(20)) }
     // Paused from its app (a file in its folder): no room said, with why, until it is gone.
     std::fs::write(folder.join("paused"), "").unwrap();
     until("paused", &|s| s["state"] == "paused" && s["room"]["jobs"] == 0);
@@ -188,8 +196,8 @@ fn a_computer_ends_a_vm_at_its_jobs_longest_time_or_when_told_says_one_it_cannot
 fn a_computer_in_two_cis_keeps_each_ones_jobs_and_caches_apart() {
     let dir = temp("two");
     let forever = vm(&dir, false);
-    let (a, asked_a) = scripted(vec![Some((200, r#"{"work":[{"name":"x","work":{},"cpu":1,"ram_gb":1}]}"#)), Some((200, "{}")), Some((200, r#"{"clear":true,"version":"9.9.10-rc.1"}"#)), Some((401, REMOVED))]);
-    let (b, asked_b) = scripted(vec![Some((200, r#"{"work":[{"name":"x","work":{},"cpu":1,"ram_gb":1}]}"#)), Some((200, r#"{"stop":["x"]}"#)), Some((200, r#"{"version":"9.9.9"}"#)), Some((200, "{}")), Some((401, REMOVED))]);
+    let (a, asked_a) = scripted(vec![Some((200, r#"{"work":[{"name":"x","work":{},"cpu":1,"ram_gb":1}]}"#)), Some((200, "{}")), Some((200, r#"{"clear":true,"version":"9.9.10-rc.1"}"#)), Some((200, r#"{"version":"9.9.10-rc.1"}"#)), Some((401, REMOVED))]);
+    let (b, asked_b) = scripted(vec![Some((200, r#"{"work":[{"name":"x","work":{},"cpu":1,"ram_gb":1}]}"#)), Some((200, r#"{"stop":["x"]}"#)), Some((200, r#"{"version":"9.9.9"}"#)), Some((200, r#"{"version":"9.9.9"}"#)), Some((401, REMOVED))]);
     let folder = temp("two-folder");
     std::fs::write(folder.join("host.json"), serde_json::json!({ "joins": [{ "plane": a, "host": "haaa", "runner": "a-ci", "key": "superci_host_a" }, { "plane": b, "host": "hbbb", "runner": "b-ci", "key": "superci_host_b" }] }).to_string()).unwrap();
     for (d, bytes) in [("cache/haaa", 10_000), ("cache/hbbb", 50_000), ("cache/hgone", 1), ("registry/hgone", 1)] {
@@ -201,7 +209,7 @@ fn a_computer_in_two_cis_keeps_each_ones_jobs_and_caches_apart() {
     assert!(code == Some(1) && said.matches("Job x started.").count() == 2 && said.matches("Job x stopped.").count() == 1 && said.contains("The caches of a-ci are cleared, as asked."), "{said}");
     // (A release candidate of a later version is newer than the release before it, by its numbers.)
     let first = |v: &str| said.find(&format!("Updating to {v}, as the newest of its control planes."));
-    assert!(first("9.9.10-rc.1").is_some_and(|rc| first("9.9.9").is_none_or(|r| rc < r)) && said.contains("removed from its CIs"), "{said}");
+    assert!(first("9.9.10-rc.1").is_some() && first("9.9.9").is_none() && said.contains("removed from its CIs"), "{said}");
     let bodies = |asked: Vec<String>, key: &str| -> Vec<serde_json::Value> {
         assert!(asked.iter().all(|a| a.contains(&format!("authorization: Bearer {key}"))), "{asked:?}");
         asked.iter().map(|a| serde_json::from_str(a.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect()
@@ -217,9 +225,67 @@ fn a_computer_in_two_cis_keeps_each_ones_jobs_and_caches_apart() {
 }
 
 #[test]
+fn the_host_reports_the_shared_budget_and_caps_each_job_at_it() {
+    let folder = temp("shared-budget");
+    let (plane, asked) = scripted(vec![Some((401, REMOVED))]);
+    std::fs::write(folder.join("host.json"), serde_json::json!({ "joins": [{ "plane": plane, "host": "habc", "runner": "computers", "key": "superci_host_x" }] }).to_string()).unwrap();
+    let (code, said) = ended(&["serve", &format!("--folder={}", folder.display()), "--github-sizing=true", "--total-cpus=1", "--total-memory-gb=1", "--cpus=4", "--memory-gb=8"], &[("SUPERCI_HOST_VM", "/nowhere/vm")]);
+    assert!(code == Some(1) && said.contains("removed from the CI"), "{said}");
+    let requests = asked.join().unwrap();
+    let hello: serde_json::Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let room = &hello["room"];
+    assert_eq!(room["github_sizing"], true);
+    assert!(room["cpus"] == 1 && room["job_cpus"] == 1 && room["memory_mb"] == 1024 && room["job_memory_mb"] == 1024, "{room}");
+}
+
+#[test]
+fn shared_disk_counts_running_jobs_before_they_write_and_releases_their_space() {
+    let folder = temp("disk-budget");
+    let forever = vm(&folder, false);
+    let (plane, asked) = scripted(vec![
+        Some((200, r#"{"work":[{"name":"linux","disk_gb":20,"work":{}},{"name":"mac","work":{"os":"macos"}},{"name":"extra","disk_gb":1,"work":{}}]}"#)),
+        Some((200, r#"{"stop":["linux"]}"#)),
+        Some((200, r#"{"stop":["mac"]}"#)),
+        Some((401, REMOVED))]);
+    std::fs::write(folder.join("host.json"), serde_json::json!({ "joins": [{ "plane": plane, "host": "habc", "runner": "computers", "key": "superci_host_x" }] }).to_string()).unwrap();
+    let free = folder.join("free");
+    std::fs::write(&free, "180").unwrap();
+    let (_, said) = ended(&["serve", &format!("--folder={}", folder.display()), "--jobs=8", "--disk-gb=20", "--total-disk-gb=120"],
+        &[("SUPERCI_HOST_VM", &forever), ("SUPERCI_HOST_FREE", free.to_str().unwrap())]);
+    assert!(said.contains("Job extra not started") && !said.contains("Job extra started"), "{said}");
+    let rooms = asked.join().unwrap().into_iter().map(|r| {
+        let body: serde_json::Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let room = &body["room"];
+        (room["disk_budget"]["left_gb"].as_u64().unwrap(), room["jobs"].as_u64().unwrap())
+    }).collect::<Vec<_>>();
+    assert_eq!(rooms, [(120, 6), (0, 0), (20, 1), (120, 6)]);
+}
+
+#[test]
+fn shared_disk_survives_restarting_the_service_with_jobs_from_an_older_version() {
+    let folder = temp("disk-adopt");
+    let (plane, asked) = scripted(vec![Some((401, REMOVED))]);
+    std::fs::write(folder.join("host.json"), serde_json::json!({ "joins": [{ "plane": plane, "host": "habc", "runner": "computers", "key": "superci_host_x" }] }).to_string()).unwrap();
+    let mut children = vec![];
+    for (name, macos) in [("linux", false), ("mac", true)] {
+        let dir = folder.join("jobs").join(format!("habc-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = locked_job(&dir);
+        std::fs::write(dir.join("state.json"), serde_json::json!({ "name": name, "host": "habc", "pid": job.id(), "cpu": 1, "memory_mb": 1024, "until_ms": 4102444800000u64, "version": "0.23.5", "macos": macos }).to_string()).unwrap();
+        std::fs::write(dir.join("job.json"), r#"{"disk_gb":20}"#).unwrap();
+        children.push(job);
+    }
+    let _ = ended(&["serve", &format!("--folder={}", folder.display()), "--total-disk-gb=135"], &[("SUPERCI_HOST_VM", "/nowhere")]);
+    for mut child in children { let _ = child.kill(); let _ = child.wait(); }
+    let requests = asked.join().unwrap();
+    let hello: serde_json::Value = serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(hello["room"]["disk_budget"]["left_gb"], 15, "{hello}");
+}
+
+#[test]
 fn its_room_is_a_number_of_each_within_what_a_computer_has() {
     let folder = temp("give");
-    for flag in ["--jobs=0", "--cpus=x", "--memory-gb=99999", "--disk-gb=0"] {
+    for flag in ["--jobs=0", "--cpus=x", "--memory-gb=99999", "--disk-gb=0", "--total-cpus=0", "--total-memory-gb=x", "--total-disk-gb=0", "--cache-gb=0"] {
         let o = Command::new(env!("CARGO_BIN_EXE_superci-host")).args(["serve", "--plane=https://a.example", &format!("--folder={}", folder.display()), flag]).output().unwrap();
         let name = flag.trim_start_matches("--").split('=').next().unwrap();
         assert!(o.status.code() == Some(2) && String::from_utf8_lossy(&o.stderr).contains(&format!("--{name} is a number from 1 to")), "{o:?}");
@@ -636,10 +702,13 @@ fn a_joined_computer_serves_as_a_service_started_with_it_and_stopped_by_delete()
     assert!(!home.join(".config/systemd/user/superci-host.service").exists());
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("host.json"), &refused).unwrap();
-    // A tool that fails is said.
+    assert!(run(&["service", "create", &folder_flag]).status.success());
+    // A tool that fails is said: making a service, and stopping this folder's as it is taken out.
     std::fs::write(bin.join("systemctl"), "#!/bin/sh\necho no user bus >&2\nexit 1\n").unwrap();
     let failed = run(&["service", "create", &folder_flag]);
     assert!(failed.status.code() == Some(1) && String::from_utf8_lossy(&failed.stderr).contains("`systemctl --user daemon-reload` failed: no user bus"), "{failed:?}");
+    let failed = run(&["delete", &folder_flag, "--confirm"]);
+    assert!(failed.status.code() == Some(1) && String::from_utf8_lossy(&failed.stderr).contains("failed: no user bus"), "{failed:?}");
     let wrong = run(&["service"]);
     assert_eq!(wrong.status.code(), Some(2));
 }
@@ -720,6 +789,14 @@ fn a_computer_moves_to_its_control_planes_version_from_the_release_checked_by_it
     let asked = asked.join().unwrap();
     assert!(asked[0].starts_with(&format!("GET /v9.9.9/superci-host-{os}-{cpu}.sig ")) && asked[1].starts_with(&format!("GET /v9.9.9/superci-host-{os}-{cpu} ")), "{asked:?}");
 
+    // A rollback uses the same signed path, with the old release requested by the plane.
+    let (plane, _) = scripted(vec![Some((200, r#"{"work":[],"stop":[],"version":"0.23.3"}"#))]);
+    let (releases, asked) = scripted(vec![Some((200, sum)), Some((200, new))]);
+    let (code, said, now) = run(&plane, &releases);
+    assert!(code == Some(0) && said.contains("Updating to 0.23.3, as the control plane."), "{said}");
+    assert_eq!(now, new.as_bytes());
+    assert!(asked.join().unwrap()[0].starts_with("GET /v0.23.3/"));
+
     // A file not signed with the release key (no signature, one of something else, or by another key): not put in
     // place, said once, and not asked for again soon.
     for (sig, signed_by) in [("!!", signer()), ("AAAA", signer()), (signature(b"another file"), signer()), (sum, "04ab"), (sum, "04a"), (sum, "a\u{e9}")] {
@@ -741,13 +818,14 @@ fn a_computer_moves_to_its_control_planes_version_from_the_release_checked_by_it
     let (plane, _) = scripted(vec![Some((200, r#"{"work":[],"stop":[],"version":""}"#)), Some((200, r#"{"work":[],"stop":[],"version":"9.9/x"}"#)), Some((401, REMOVED))]);
     let (_, said, _) = run(&plane, "http://127.0.0.1:9");
     assert!(said.contains(r#"Not updated to : "" is not a version"#) && said.contains(r#""9.9/x" is not a version"#), "{said}");
-    // One signed that is no program: put in place, but not started; said.
+    // The OS refuses to start this signed file. The next service start must still run the old binary.
     let junk: &'static str = "#!/nowhere/sh\n";
     let junk_sum = signature(junk.as_bytes());
     let (plane, _) = scripted(vec![Some((200, hello)), Some((401, REMOVED))]);
     let (releases, _) = scripted(vec![Some((200, junk_sum)), Some((200, junk))]);
-    let (code, said, _) = run(&plane, &releases);
+    let (code, said, now) = run(&plane, &releases);
     assert!(code == Some(1) && said.contains("Not started again on 9.9.9: "), "{said}");
+    assert_eq!(now, std::fs::read(env!("CARGO_BIN_EXE_superci-host")).unwrap());
 }
 
 /// A version is not moved to while the job image's disk is being made (a restart would cut it): here its VM's programs
@@ -805,6 +883,10 @@ fn a_computer_deleted_on_itself_leaves_its_ci_by_its_own_key_and_its_folder_goes
         let o = c.output().unwrap();
         assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Nothing of superci-host is left here"), "{o:?}");
     }
+    // An empty HOME: no service looked for (its file would be read from wherever this runs), the rest as usual.
+    let (plane, _) = scripted(vec![Some((200, "{}"))]);
+    let o = Command::new(env!("CARGO_BIN_EXE_superci-host")).args(["delete", "--confirm", &format!("--folder={}", joined_folder(&plane).display())]).env("HOME", "").output().unwrap();
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("service"), "{o:?}");
     // Its control plane erring as it leaves: said, with how to take it out there.
     let (plane, _) = scripted(vec![Some((500, r#"{"error":"busy"}"#))]);
     let o = Command::new(env!("CARGO_BIN_EXE_superci-host")).args(["delete", "--confirm", &format!("--folder={}", joined_folder(&plane).display())]).env("HOME", &home).output().unwrap();
@@ -1268,20 +1350,31 @@ fn failing_kit() -> std::path::PathBuf {
 }
 
 /// The images a disk test's registry has: `reg.example/acme/app:1` (an index), GitHub's runner image, and the slim
-/// and full ones.
+/// and full ones (Ubuntu 26.04's, and 24.04's).
 fn images() -> Vec<Route> {
     [image_routes("acme/app", "1", &[(b"layer one", GZIP)], true), image_routes("actions/actions-runner", "latest", &[(b"the runner", GZIP)], false),
-        image_routes("catthehacker/ubuntu", "act-24.04", &[(&[1u8; 3000], GZIP)], false), image_routes("catthehacker/ubuntu", "full-24.04", &[(&[2u8; 3000], GZIP)], false)].concat()
+        image_routes("catthehacker/ubuntu", "act-26.04", &[(&[1u8; 3000], GZIP)], false), image_routes("catthehacker/ubuntu", "full-26.04", &[(&[2u8; 3000], GZIP)], false),
+        image_routes("catthehacker/ubuntu", "act-24.04", &[(&[3u8; 3000], GZIP)], false), image_routes("catthehacker/ubuntu", "full-24.04", &[(&[4u8; 3000], GZIP)], false)].concat()
+}
+
+/// The builder VM and registry are stand-ins. Give their host a fixed amount of free space
+/// so unpacking the test archive on a small runner cannot change which disk requests fit.
+#[cfg(target_os = "linux")]
+fn disk_test_space() -> String {
+    let free = temp("disk-space").join("free");
+    std::fs::write(&free, "50").unwrap();
+    free.display().to_string()
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_images_layers_are_pulled_checked_by_their_digests_and_a_disk_not_made_is_said() {
+    let free = disk_test_space();
     let kit = failing_kit();
     let disk = |reg: &str, folder: &std::path::Path, args: &[&str]| {
         let (folder, kit) = (format!("--folder={}", folder.display()), format!("--kit={}", kit.display()));
         let args = [&["disk", folder.as_str(), kit.as_str()][..], args].concat();
-        ended(&args, &[("SUPERCI_HOST_REGISTRY", reg)])
+        ended(&args, &[("SUPERCI_HOST_REGISTRY", reg), ("SUPERCI_HOST_FREE", &free)])
     };
     let app = ["--image=reg.example/acme/app:1", "--job-disk-gb=1"];
     // Pulled (an index's image for this computer), its layers kept by their digests; the VM that makes the disk fails.
@@ -1309,6 +1402,11 @@ fn an_images_layers_are_pulled_checked_by_their_digests_and_a_disk_not_made_is_s
     assert!(said.contains("GitHub's full image needs about 1 GB"), "{said}");
     let (_, said) = disk(&reg, &temp("room"), &["--image=slim", "--job-disk-gb=16000"]);
     assert!(said.trim_end().ends_with("lower --disk-gb"), "{said}");
+    // (Either on Ubuntu 24.04, by its name.)
+    for (image, named) in [("full24", "full-24.04"), ("slim24", "act-24.04")] {
+        let (_, said) = disk(&reg, &temp("room"), &[&format!("--image={image}"), "--job-disk-gb=16000"]);
+        assert!(said.contains(&format!("ghcr.io/catthehacker/ubuntu:{named} needs about 1 GB")), "{said}");
+    }
 
     // What a registry answers that is no image this computer takes, each said.
     let changed = |f: &dyn Fn(&mut Route)| { let mut r = images(); r.iter_mut().for_each(f); r };
@@ -1357,13 +1455,44 @@ fn saying_kit(said: &str) -> std::path::PathBuf {
     kit
 }
 
+/// Disks left by 0.23.3. Only Slim needs a new disk to include the runner's ICU package.
+#[cfg(target_os = "linux")]
+#[test]
+fn slim_rebuilds_an_old_disk_without_icu_and_full_keeps_its_disk() {
+    let free = disk_test_space();
+    let reg = registry(images(), None, "");
+    for (image, tag) in [("slim", "act-26.04"), ("full", "full-26.04")] {
+        let folder = temp(image);
+        let disks = folder.join("disks");
+        std::fs::create_dir_all(&disks).unwrap();
+        // These registry fixtures have one manifest per tag, without an index.
+        let key = sha(format!("2 {tag}: latest:home/runner/").as_bytes());
+        let old = disks.join(format!("{}.ext4", key.trim_start_matches("sha256:")));
+        std::fs::write(&old, b"before the upgrade").unwrap();
+        let disk = |kit: &std::path::Path| {
+            let (code, said) = ended(&["disk", &format!("--folder={}", folder.display()), &format!("--kit={}", kit.display()), &format!("--image={image}"), "--job-disk-gb=1"],
+                &[("SUPERCI_HOST_REGISTRY", &reg), ("SUPERCI_HOST_FREE", &free)]);
+            assert_eq!(code, Some(0), "{said}");
+            std::path::PathBuf::from(said.lines().find(|line| line.ends_with(".ext4")).unwrap())
+        };
+        let current = if image == "slim" {
+            let made = disk(&saying_kit("build: /dev/vda made, 2 files"));
+            assert_ne!(made, old);
+            made
+        } else { old };
+        // Reusing a suitable disk must work even when no VM can start to make one.
+        assert_eq!(disk(&failing_kit()), current);
+    }
+}
+
 /// An image's disk said made by its builder VM: kept, and what the disks and layers before it left removed (but the
 /// disk a running job boots from); one said not made, said.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_images_disk_made_is_kept_and_what_it_replaces_goes() {
+    let free = disk_test_space();
     let reg = registry(images(), None, "");
-    let disk = |kit: &std::path::Path, folder: &std::path::Path| ended(&["disk", &format!("--folder={}", folder.display()), &format!("--kit={}", kit.display()), "--image=reg.example/acme/app:1", "--job-disk-gb=1"], &[("SUPERCI_HOST_REGISTRY", &reg)]);
+    let disk = |kit: &std::path::Path, folder: &std::path::Path| ended(&["disk", &format!("--folder={}", folder.display()), &format!("--kit={}", kit.display()), "--image=reg.example/acme/app:1", "--job-disk-gb=1"], &[("SUPERCI_HOST_REGISTRY", &reg), ("SUPERCI_HOST_FREE", &free)]);
     let folder = temp("made");
     for d in ["disks/other.ext4", "disks/running.ext4", "blobs/sha256-old"] { std::fs::create_dir_all(folder.join(d).parent().unwrap()).unwrap(); std::fs::write(folder.join(d), "x").unwrap() }
     std::fs::create_dir_all(folder.join("disks/other.build")).unwrap();
@@ -1390,6 +1519,7 @@ fn an_images_disk_made_is_kept_and_what_it_replaces_goes() {
     sweep(&|envs| {
         let mut envs = envs.to_vec();
         envs.push(("SUPERCI_HOST_REGISTRY", &reg));
+        envs.push(("SUPERCI_HOST_FREE", &free));
         within(&["disk", &format!("--folder={}", temp("swept-made").display()), &format!("--kit={}", kit.display()), "--image=reg.example/acme/app:1", "--job-disk-gb=1"], &envs, std::time::Duration::from_secs(20))
     });
 }
@@ -1441,11 +1571,13 @@ fn a_disk_not_made_for_want_of_room_is_made_once_there_is_room() {
 #[cfg(target_os = "linux")]
 #[test]
 fn every_step_of_an_images_disk_made_failing_is_said() {
+    let free = disk_test_space();
     let reg = registry(images(), Some("t1"), r#"Bearer realm="{url}/token",service="reg",scope="pull""#);
     let parts = kit_parts(|_| {});
     sweep(&|envs| {
         let mut envs = envs.to_vec();
         envs.push(("SUPERCI_HOST_REGISTRY", &reg));
+        envs.push(("SUPERCI_HOST_FREE", &free));
         envs.extend(parts.iter().map(|(k, v)| (*k, v.as_str())));
         within(&["disk", &format!("--folder={}", temp("swept-disk").display()), "--image=reg.example/acme/app:1", "--job-disk-gb=1"], &envs, std::time::Duration::from_secs(20))
     });
@@ -1468,9 +1600,10 @@ fn kit_parts(change: impl Fn(&mut Route)) -> [(&'static str, String); 3] {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_kit_is_made_of_what_the_program_carries_and_what_it_fetches_checked_by_its_sha256() {
+    let free = disk_test_space();
     let reg = registry(images(), None, "");
     let disk = |folder: &std::path::Path, parts: &[(&'static str, String)]| {
-        let envs: Vec<(&str, &str)> = [("SUPERCI_HOST_REGISTRY", reg.as_str())].into_iter().chain(parts.iter().map(|(k, v)| (*k, v.as_str()))).collect();
+        let envs: Vec<(&str, &str)> = [("SUPERCI_HOST_REGISTRY", reg.as_str()), ("SUPERCI_HOST_FREE", free.as_str())].into_iter().chain(parts.iter().map(|(k, v)| (*k, v.as_str()))).collect();
         ended(&["disk", &format!("--folder={}", folder.display()), "--image=reg.example/acme/app:1", "--job-disk-gb=1"], &envs)
     };
     // Made in the computer's folder, for this version: its VM (one that fails here) is started from it.
@@ -1505,6 +1638,11 @@ fn cache_node(plane: &str, reg: &str, envs: &[(&str, &str)]) -> (Child, Option<(
     let (mut cache, mut mirror) = (String::new(), String::new());
     let at = (out.read_line(&mut cache).unwrap_or(0) > 0 && out.read_line(&mut mirror).unwrap_or(0) > 0).then(|| (format!("http://{}", cache.trim()), format!("http://{}", mirror.trim())));
     (node, at, dir)
+}
+
+/// Whether a file so named is anywhere under `dir`.
+fn found(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name() == name || (e.path().is_dir() && found(&e.path(), name)))
 }
 
 /// What Docker Hub has, for the mirror's tests.
@@ -1609,7 +1747,7 @@ fn every_step_of_a_jobs_cache_node_and_mirror_failing_is_answered_or_dropped() {
     let token = superci_testkit::GitHub::job_token(&serde_json::json!({ "repository_id": "197814629", "ac": serde_json::json!([{ "Scope": "refs/heads/main", "Permission": 3 }]).to_string(), "exp": 4_102_444_800u64 }));
     let reg = registry(hub(), None, "");
     sweep(&|envs| {
-        let (mut node, at, _) = cache_node(&served.url, &reg, envs);
+        let (mut node, at, node_dir) = cache_node(&served.url, &reg, envs);
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(std::time::Duration::from_secs(10))).build().into();
         if let Some((cache, mirror)) = at {
             // (Each run its own entry: the runs share the control plane.)
@@ -1622,7 +1760,14 @@ fn every_step_of_a_jobs_cache_node_and_mirror_failing_is_answered_or_dropped() {
             let hit = post("lookup", serde_json::json!({ "token": token, "key": key, "version": version }));
             if let Some(url) = hit["pieces"][0]["url"].as_str() { let _ = agent.get(&url.replace("http://169.254.169.254:82", &cache)).header("range", "bytes=1-2").call(); }
             let _ = agent.get(&format!("{cache}/cache/{link}/cache")).call();
-            for path in ["/v2/library/alpine/manifests/3".to_string(), format!("/v2/library/alpine/blobs/{}", sha(b"a layer")), format!("/v2/library/alpine/blobs/{}", sha(b"a layer"))] { let _ = agent.get(&format!("{mirror}{path}")).call(); }
+            let layer = format!("/v2/library/alpine/blobs/{}", sha(b"a layer"));
+            for path in ["/v2/library/alpine/manifests/3", &layer] { let _ = agent.get(&format!("{mirror}{path}")).call(); }
+            // (Asked again once it is kept, to be given from the computer: it is kept just after it is given on.)
+            let kept = format!("sha256-{}", sha(b"a layer").trim_start_matches("sha256:"));
+            // (Four runs at once on a busy runner: a second was not always enough.)
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !found(&node_dir, &kept) && std::time::Instant::now() < until { std::thread::sleep(std::time::Duration::from_millis(20)) }
+            let _ = agent.get(&format!("{mirror}{layer}")).call();
         }
         let _ = node.kill();
         let _ = node.wait();

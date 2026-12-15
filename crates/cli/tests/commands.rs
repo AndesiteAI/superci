@@ -289,12 +289,12 @@ fn queues_are_made_changed_made_default_and_deleted_from_the_cli() {
 }
 
 #[test]
-fn a_checkouts_workflows_are_read_and_routed_through_the_superci_variable() {
+fn a_checkouts_workflows_are_read_and_each_job_routed_through_superci_with_forks_on_githubs_runners() {
     let served = serve(|_| {});
     let home = common::signed_in(&served);
     let dir = home.join("checkout");
     std::fs::create_dir_all(dir.join(".github/workflows")).unwrap();
-    let ci = "on: push\njobs:\n  tests:\n    runs-on: superci/cpu=8 # fast\n    steps:\n      - run: make test\n  gpu:\n    runs-on: superci/gpu=any\n  deploy:\n    environment: prod\n    runs-on: ubuntu-latest\n";
+    let ci = "on: push\njobs:\n  tests:\n    runs-on: superci/cpu=8 # fast\n    steps:\n      - run: make test\n  gpu:\n    runs-on: superci/gpu=any\n  deploy:\n    environment: prod\n    runs-on: ubuntu-latest\n  old:\n    runs-on: ${{ fromJSON(vars.SUPERCI || '{}')['ci.yml/jobs/old'] || 'superci/cpu=4' }}\n";
     std::fs::write(dir.join(".github/workflows/ci.yml"), ci).unwrap();
     std::fs::write(dir.join(".github/workflows/notes.txt"), "not a workflow").unwrap();
     std::fs::write(dir.join(".github/workflows/release.yaml"), "on: push\njobs:\n  ship:\n    runs-on: [self-hosted, linux]\n").unwrap();
@@ -307,9 +307,9 @@ fn a_checkouts_workflows_are_read_and_routed_through_the_superci_variable() {
     let o = in_dir(&["workflows", "list", "--json"]);
     let listed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let states: Vec<(&str, &str)> = listed["jobs"].as_array().unwrap().iter().map(|j| (j["job"].as_str().unwrap(), j["route"]["state"].as_str().unwrap())).collect();
-    assert_eq!(states, [("tests", "routable"), ("gpu", "pinned"), ("deploy", "routable"), ("ship", "other")], "{listed}");
+    assert_eq!(states, [("tests", "routable"), ("gpu", "routable"), ("deploy", "routable"), ("old", "routable"), ("ship", "other")], "{listed}");
     let said = String::from_utf8_lossy(&in_dir(&["workflows", "list"]).stdout).into_owned();
-    assert!(said.contains(".github/workflows/ci.yml  tests  not routed: `superci workflows update` routes it as superci/cpu=8") && said.contains("stays on SuperCI's runners"), "{said}");
+    assert!(said.contains(".github/workflows/ci.yml  tests  not routed: `superci workflows update` routes it as superci/cpu=8") && said.contains("left as it is: runs-on [self-hosted, linux]"), "{said}");
     // A workflow that cannot be read, and one that cannot be written: said, by name.
     std::fs::create_dir_all(dir.join(".github/workflows/broken.yml")).unwrap();
     let o = in_dir(&["workflows", "list"]);
@@ -320,30 +320,19 @@ fn a_checkouts_workflows_are_read_and_routed_through_the_superci_variable() {
     let o = in_dir(&["workflows", "update"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(".github/workflows/ci.yml: "), "{}", String::from_utf8_lossy(&o.stderr));
     std::fs::set_permissions(dir.join(".github/workflows/ci.yml"), std::fs::Permissions::from_mode(0o644)).unwrap();
-    // A dry run writes nothing; the update tells the control plane the labels, then rewrites the lines.
-    let o = in_dir(&["workflows", "update", "--dry-run", "--json"]);
-    let would: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(would["form"]["fields"]["action"], "route_labels", "{would}");
+    // A dry run writes nothing; the update rewrites the lines (GitHub's label as SuperCI's plain one, a line of 0.22.0
+    // as its fallback), each with GitHub's runner for a fork's pull request.
+    let would: serde_json::Value = serde_json::from_slice(&in_dir(&["workflows", "update", "--dry-run", "--json"]).stdout).unwrap();
+    assert_eq!(would["would"], "rewrite 1 workflow file so each job runs through SuperCI", "{would}");
     assert_eq!(std::fs::read_to_string(dir.join(".github/workflows/ci.yml")).unwrap(), ci);
     let o = in_dir(&["workflows", "update"]);
-    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Rewrote .github/workflows/ci.yml. Commit and push them"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Rewrote .github/workflows/ci.yml. Commit and push them: each job then runs where SuperCI places it"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let now = std::fs::read_to_string(dir.join(".github/workflows/ci.yml")).unwrap();
-    assert!(now.contains("    runs-on: ${{ fromJSON(vars.SUPERCI || '{}')['superci/cpu=8'] || 'superci/cpu=8' }} # fast") && now.contains("['superci/cpu=2'] || 'superci/cpu=2'") && now.contains("runs-on: superci/gpu=any"), "{now}");
-    let routing = json(&home, &["status"]).1["status"]["routing"].clone();
-    assert_eq!(routing["route_labels"], serde_json::json!(["superci/cpu=2", "superci/cpu=8"]), "{routing}");
-    assert!(routing["route_repos"].is_null(), "no GitHub origin: no repository told");
-    // Again: nothing left to route; a checkout whose origin is GitHub's tells its repository too.
-    assert!(std::process::Command::new("git").current_dir(&dir).args(["remote", "add", "origin", "https://github.com/acme/app.git"]).status().unwrap().success());
+    let fork = "${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || ";
+    for line in [format!("    runs-on: {fork}'superci/cpu=8' }}}} # fast"), format!("    runs-on: {fork}'superci/gpu=any' }}}}"), format!("    runs-on: {fork}'superci' }}}}"), format!("    runs-on: {fork}'superci/cpu=4' }}}}")] { assert!(now.contains(&line), "{line}\n\n{now}") }
+    // Again: nothing left to route, and each said routed.
     assert!(String::from_utf8_lossy(&in_dir(&["workflows", "update"]).stdout).contains("Every job that can be routed is."));
-    assert_eq!(json(&home, &["status"]).1["status"]["routing"]["route_repos"], serde_json::json!(["acme/app"]));
-    // With a vendor first and SuperCI's own runners taken out: read without runners of its own.
-    assert!(common::command(&home).args(["runners", "create", "groundbox"]).output().unwrap().status.success());
-    assert!(common::command(&home).args(["runners", "order", "groundbox"]).output().unwrap().status.success());
-    assert!(String::from_utf8_lossy(&in_dir(&["workflows", "list"]).stdout).contains("routed (superci/cpu=8)"));
-    // (Updated so: its line falls back to GitHub's own machine, not SuperCI's label, as no runner of its own is on.)
-    assert!(in_dir(&["workflows", "update"]).status.success());
-    let now = std::fs::read_to_string(dir.join(".github/workflows/ci.yml")).unwrap();
-    assert!(now.contains("['superci/cpu=8'] || '") && !now.contains("['superci/cpu=8'] || 'superci/cpu=8'"), "{now}");
+    assert!(String::from_utf8_lossy(&in_dir(&["workflows", "list"]).stdout).contains("routed (superci/cpu=8; a fork's pull request on ubuntu-latest)"));
     // No workflows: said.
     std::fs::remove_file(dir.join(".github/workflows/ci.yml")).unwrap();
     std::fs::remove_file(dir.join(".github/workflows/release.yaml")).unwrap();
@@ -352,7 +341,7 @@ fn a_checkouts_workflows_are_read_and_routed_through_the_superci_variable() {
 }
 
 #[test]
-fn a_repository_gets_its_carrier_on_a_branch_of_its_own() {
+fn the_carrier_is_added_to_the_checkout_without_pushing_or_overwriting() {
     let served = serve(|_| {});
     let home = common::signed_in(&served);
     let (dir, remote) = (home.join("checkout"), home.join("remote.git"));
@@ -361,9 +350,7 @@ fn a_repository_gets_its_carrier_on_a_branch_of_its_own() {
     git(&home, &["init", "-q", "--bare", remote.to_str().unwrap()]);
     git(&dir, &["init", "-q"]);
     let in_dir = |args: &[&str]| common::command(&home).current_dir(&dir).args(args).output().unwrap();
-    // No origin to push to: git's refusal said, nothing told to the control plane.
-    let o = in_dir(&["repositories", "update", "--repo=acme/app"]);
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("git push"), "{}", String::from_utf8_lossy(&o.stderr));
+    let file = dir.join(".github/workflows/superci.yml");
     git(&dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
     // Its origin is not GitHub's: which repository is asked.
     let o = in_dir(&["repositories", "update"]);
@@ -373,30 +360,29 @@ fn a_repository_gets_its_carrier_on_a_branch_of_its_own() {
     let would: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(would["form"]["fields"]["action"], "carrier_add", "{would}");
     assert!(git(&remote, &["branch", "--list"]).is_empty());
-    let o = in_dir(&["repositories", "update", "--repo=acme/app"]);
-    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("acme/app has its carrier (branch superci)"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-    // The branch holds the carrier alone; the checkout's own branches and files are as they were.
-    assert_eq!(git(&remote, &["ls-tree", "-r", "--name-only", "superci"]), ".github/workflows/superci.yml");
-    assert_eq!(git(&remote, &["show", "superci:.github/workflows/superci.yml"]), superci_core::plane::CARRIER_YML.trim_end());
-    assert!(std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).all(|e| e.file_name() == ".git"));
-    let first = git(&remote, &["rev-parse", "superci"]);
-    // Each step git refuses, and no folder for the carrier's file: said, the branch as it was.
-    let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap();
-    let bin = home.join("fake-git");
-    std::fs::create_dir_all(&bin).unwrap();
-    for step in ["hash-object", "update-index", "write-tree", "commit-tree", "push"] {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(bin.join("git"), format!("#!/bin/sh\n[ \"$1\" = {step} ] && {{ echo \"refused {step}\" >&2; exit 1; }}\nexec {} \"$@\"\n", real.trim())).unwrap();
-        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let o = common::command(&home).current_dir(&dir).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).args(["repositories", "update", "--repo=acme/app"]).output().unwrap();
-        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(&format!("refused {step}")), "{step}: {}", String::from_utf8_lossy(&o.stderr));
-    }
-    let o = common::command(&home).current_dir(&dir).env("TMPDIR", home.join("no-such-folder")).args(["repositories", "update", "--repo=acme/app"]).output().unwrap();
-    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no-such-folder"), "{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(git(&remote, &["rev-parse", "superci"]), first);
-    // Again: the same commit.
-    assert!(in_dir(&["repositories", "update", "--repo=acme/app"]).status.success());
-    assert_eq!(git(&remote, &["rev-parse", "superci"]), first);
+    assert!(!file.exists());
+    let update = || in_dir(&["repositories", "update", "--repo=acme/app"]);
+    let o = update();
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("default branch"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), superci_core::plane::CARRIER_YML);
+    assert!(update().status.success());
+    // An older carrier of SuperCI's (one that held the whole script, before 0.23.7) is brought up to date.
+    std::fs::write(&file, format!("{}\nname: SuperCI\n# the old script\n", superci_core::plane::CARRIER_YML.lines().next().unwrap())).unwrap();
+    assert!(update().status.success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), superci_core::plane::CARRIER_YML);
+    std::fs::write(&file, "# custom workflow").unwrap();
+    let o = update();
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Kept"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# custom workflow");
+    assert!(git(&remote, &["branch", "--list"]).is_empty());
+    assert!(git(&dir, &["ls-files"]).is_empty());
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(!update().status.success());
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::remove_dir(file.parent().unwrap()).unwrap();
+    std::fs::write(file.parent().unwrap(), "blocked").unwrap();
+    assert!(!update().status.success());
     let routing = json(&home, &["status"]).1["status"]["routing"].clone();
     assert_eq!(routing["carriers"], serde_json::json!(["acme/app"]), "{routing}");
     // Not a checkout: said. --runners takes api alone.
@@ -421,7 +407,7 @@ fn label_rows_changes_need_a_sign_in_and_reading_needs_a_control_plane() {
     let made = json(&home, &["keys", "create", "reader"]).1;
     let (plane, secret) = (made["env"]["SUPERCI_PLANE"].as_str().unwrap().to_string(), made["env"]["SUPERCI_KEY"].as_str().unwrap().to_string());
     let key = [("SUPERCI_PLANE", plane.as_str()), ("SUPERCI_KEY", secret.as_str())];
-    for args in [&["runners", "create", "groundbox"][..], &["runners", "delete", "groundbox", "--confirm"], &["workflows", "update"], &["repositories", "update", "--repo=acme/app"], &["repositories", "update", "--repo=acme/app", "--routed=true"]] {
+    for args in [&["runners", "create", "groundbox"][..], &["runners", "delete", "groundbox", "--confirm"], &["repositories", "update", "--repo=acme/app"]] {
         let (ok, said) = with(&key, args);
         assert!(!ok && said.contains("SUPERCI_KEY only reads"), "{args:?}: {said}");
     }
@@ -439,7 +425,7 @@ fn a_vendors_runners_go_into_the_order_and_out_whole() {
     let order = || json(&home, &["status"]).1["status"]["routing"]["order"].as_array().cloned().unwrap_or_default().iter().map(|p| (p["cloud"].as_str().unwrap_or_default().to_string(), p["off"] == true)).collect::<Vec<_>>();
     // Added after the rows there, said with its App and how jobs reach it.
     let said = text(&["runners", "create", "groundbox"]);
-    assert!(said.contains("Groundbox is in the order now") && said.contains("github.com/apps/groundbox-dev") && said.contains("superci workflows update"), "{said}");
+    assert!(said.contains("Groundbox is in the order now") && said.contains("github.com/apps/groundbox-dev") && said.contains("uses: supercorp-ai/superci/.github/workflows/route.yml@v0") && said.contains("superci repositories update"), "{said}");
     assert_eq!(order().last().cloned(), Some(("groundbox".to_string(), false)));
     // Again: still once. Moved first by the order, as any row.
     text(&["runners", "create", "groundbox"]);
@@ -464,21 +450,6 @@ fn a_vendors_runners_go_into_the_order_and_out_whole() {
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Nothing free there"), "{}", String::from_utf8_lossy(&o.stderr));
     text(&["accounts", "update", "cloudflare", "--monthly-usd=none"]);
     text(&["runners", "update", "cloudflare", "--monthly-usd=none"]);
-    // A repository kept from the SUPERCI variable, and back; said how when asked wrong.
-    let routing = || json(&home, &["status"]).1["status"]["routing"].clone();
-    // (Asked first with --dry-run: what each would do, nothing done.)
-    let would = |args: &[&str]| json(&home, args).1["would"].as_str().unwrap_or_default().to_string();
-    assert_eq!(would(&["repositories", "update", "--repo=acme/app", "--routed=false", "--dry-run"]), "keep acme/app from reading the SUPERCI variable");
-    assert_eq!(would(&["repositories", "update", "--repo=acme/app", "--routed=true", "--dry-run"]), "let acme/app read the SUPERCI variable");
-    assert!(routing()["route_repos_out"].is_null());
-    text(&["repositories", "update", "--repo=acme/app", "--routed=false"]);
-    assert_eq!(routing()["route_repos_out"], serde_json::json!(["acme/app"]));
-    assert!(text(&["repositories", "update", "--repo=acme/app", "--routed=true"]).contains("acme/app reads the SUPERCI variable"));
-    assert_eq!((routing()["route_repos"].clone(), routing()["route_repos_out"].is_null()), (serde_json::json!(["acme/app"]), true));
-    for (args, said) in [(&["repositories", "update", "--repo=acme/app", "--routed=maybe"][..], "--routed is true or false"), (&["repositories", "update", "--routed=true"], "Say which: --repo=OWNER/NAME")] {
-        let o = superci(&home, args);
-        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(said), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
-    }
     // GitHub's own: no App to install.
     assert!(!text(&["runners", "create", "github"]).contains("github.com/apps/"));
     // A word that is no vendor's nor a cloud's: the vendors listed.
@@ -522,6 +493,26 @@ fn a_run_its_job_and_the_control_plane_are_read_signed_in() {
     assert!(job["truncated"] == false && log.contains("test 1 passed") && log.contains("test 12 passed"), "{job}");
     let said = text(&["jobs", "retrieve", &job_id]);
     assert!(said.contains("its machine was asked for") && said.contains("test 1 passed") && said.contains("test 12 passed"), "{said}");
+    // Where its time went, once its record is kept (see the control plane's `history`): its wait, and what its
+    // `superci-cache` moved, by way and place (the first hundred transfers, the rest counted).
+    {
+        let mut kept = served.store.0.lock().unwrap();
+        kept.insert(format!("historyjob:{job_id}"), "history:acme%2Fapp/CI/tests/1".into());
+        kept.insert("history:acme%2Fapp/CI/tests/1".into(), serde_json::json!({ "job_id": 1, "run_id": 1, "attempt": 1, "repo": "acme/app", "workflow": "CI", "name": "tests", "queued_ms": 0, "started_ms": 75_000, "ended_ms": 90_000 }).to_string());
+        for (i, (way, from, bytes, ms)) in [("read", "here", 377_000_000u64, 1_200u64), ("read", "here", 1_000_000, 300), ("write", "bucket", 12_000_000, 61_000)].into_iter().enumerate() {
+            kept.insert(format!("moved:{job_id}:{i:013}-a"), serde_json::json!({ "kind": "artifact", "way": way, "name": "build", "bytes": bytes, "ms": ms, "from": from }).to_string());
+        }
+    }
+    let said = text(&["jobs", "retrieve", &job_id]);
+    for line in ["It waited 1m 15s for its start.", "It read 378 MB from this computer's disk in 1.5 s.", "It wrote 12 MB to the region's bucket in 1m 01s."] { assert!(said.contains(line), "{line}: {said}") }
+    assert!(!said.contains("not counted") && !said.contains("of memory"), "{said}");
+    // (And the most memory it used, once its computer said.)
+    served.store.0.lock().unwrap().insert(format!("peak:{job_id}"), "3000".into());
+    assert!(text(&["jobs", "retrieve", &job_id]).contains("It used at most 3.1 GB of memory."));
+    for i in 3..103 { served.store.0.lock().unwrap().insert(format!("moved:{job_id}:{i:013}-a"), serde_json::json!({ "kind": "cache", "way": "read", "name": "deps", "bytes": 1, "ms": 1, "from": "bucket" }).to_string()); }
+    let job = json(&home, &["jobs", "retrieve", &job_id, "--bytes=200"]).1;
+    assert_eq!((job["record"]["started_ms"].as_u64(), job["moved"]["more"].as_u64()), (Some(75_000), Some(3)), "{job}");
+    assert!(text(&["jobs", "retrieve", &job_id]).contains("It moved 3 more, not counted here."));
 
     // Signed in: the control planes of the account, the images jobs run on in each region, the order of providers.
     let planes = json(&home, &["planes", "list"]).1;
@@ -2862,6 +2853,22 @@ fn a_control_plane_with_gitlab_alone_and_runners_is_ready_for_jobs() {
     assert!(code == 0 && v["control_plane"]["ready"] == true, "{v}");
     let said = String::from_utf8_lossy(&superci(&home, &["status"]).stdout).into_owned();
     assert!(said.contains("Jobs can run  yes"), "{said}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A public repository allowed whose organization's runner group refuses public repositories: `superci status` says
+/// its jobs would wait, with GitHub's page.
+#[test]
+fn status_says_when_the_runner_group_refuses_an_allowed_public_repository() {
+    let served = serve(|_| {});
+    served.connect_github();
+    let home = common::signed_in(&served);
+    served.github.set_public(true);
+    served.github.set_group_private_only(true);
+    let o = superci(&home, &["public_repos", "create", "acme/app"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let said = String::from_utf8_lossy(&superci(&home, &["status"]).stdout).into_owned();
+    assert!(said.contains("Public jobs   would wait: acme's runner group does not allow public repositories (acme/app); allow them at https://github.com/organizations/acme/settings/actions/runner-groups/1"), "{said}");
     let _ = std::fs::remove_dir_all(&home);
 }
 

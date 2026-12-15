@@ -67,6 +67,76 @@ fn queued(served: &Served, label: &str) -> u64 {
 }
 
 #[test]
+fn github_sizes_fall_through_without_shrinking_and_a_finishing_vm_gets_one_heartbeat() {
+    for (public, memory, expected) in [(true, 16384, "4cpu-16gb"), (false, 8192, "2cpu-8gb"), (true, 8192, "")] {
+        let served = with_order_and(&["computers", "cloudflare"], |c| c.routing.public_repos = vec!["acme/app".into()]);
+        served.github.set_public(public);
+        let (key, _) = joined_as(&served, "macos", "x64");
+        let mut r = room(1);
+        r["github_sizing"] = true.into();
+        r["job_memory_mb"] = memory.into();
+        hello(&served, &key, r.clone(), &[]);
+        let j = job(&served, queued(&served, "superci"));
+        if expected.is_empty() {
+            assert_eq!(j["cloud"], "cloudflare", "{j}");
+            assert!(j["computer_note"].as_str().unwrap().contains("at most 8 GB memory"), "{j}");
+            assert!(served.store.under("hwork:").is_empty());
+        } else {
+            assert_eq!(j["machine_type"], expected, "{j}");
+            let assigned = hello(&served, &key, r, &[]);
+            assert_eq!(assigned["work"][0]["cpu"], if public { 4 } else { 2 });
+        }
+    }
+    // No suggestion that the computer was passed over when the first row was always Cloudflare.
+    let served = with_order(&["cloudflare", "computers"]);
+    let placed = job(&served, queued(&served, "superci"));
+    assert_eq!(placed["cloud"], "cloudflare");
+    assert!(placed["computer_note"].is_null(), "{placed}");
+
+    // Fail exactly the read of a stopping VM and the write of the waiting job. Neither may
+    // register an extra runner or lose the job. Find the operations by name on the first pass.
+    use superci_testkit::Fault;
+    let mut fail = [None; 4];
+    for pass in 0..4 {
+        let released = pass != 1;
+        let served = with_order(&["computers", "cloudflare"]);
+        let (key, _) = joined(&served, "x64");
+        hello(&served, &key, room(1), &[]);
+        let first = queued(&served, "superci");
+        let given = hello(&served, &key, room(1), &[]);
+        let name = given["work"][0]["name"].as_str().unwrap();
+        hello(&served, &key, room(0), &[name]);
+        served.webhook(served.github.start(first));
+        served.webhook(served.github.finish(first, "success", "done", served.now_ms()));
+        assert_eq!(hello(&served, &key, room(0), &[name])["stop"], json!([name]));
+        let jits = || served.github.asked.lock().unwrap().iter().filter(|a| a.contains("generate-jitconfig")).count();
+        let before = jits();
+        served.arm(fail[pass].map_or(Fault::None, Fault::Store));
+        let next = queued(&served, "superci");
+        served.aws.faults.stop();
+        let ops = served.aws.faults.store_ops();
+        if pass == 0 {
+            let read = ops.iter().position(|op| op.starts_with("get_many hwork:")).unwrap_or_else(|| panic!("{ops:?}"));
+            let write = ops.iter().enumerate().skip(read + 1).find(|(_, op)| **op == format!("swap job:{next}")).unwrap_or_else(|| panic!("{ops:?}")).0;
+            fail[2] = Some(read + 1);
+            fail[3] = Some(write + 1);
+        } else if pass >= 2 {
+            assert_eq!(served.aws.faults.fired().len(), 1, "{ops:?}");
+        }
+        let waiting = job(&served, next);
+        assert_eq!(waiting["state"], "waiting", "{waiting}");
+        assert_eq!(jits(), before);
+        served.later(if pass < 2 { 3000 } else { 21_000 });
+        if released { hello(&served, &key, room(1), &[]); }
+        served.upkeep();
+        let placed = job(&served, next);
+        assert_eq!(placed["cloud"], if released { "computers" } else { "cloudflare" }, "{placed}");
+        assert_eq!(placed["computer_note"].is_null(), released);
+        assert_eq!(jits(), before + 1);
+    }
+}
+
+#[test]
 fn a_job_goes_to_a_computer_with_room_which_takes_it_once_and_stops_it_when_it_ends() {
     let served = with_order(&["computers", "cloudflare"]);
     let (key, host) = joined(&served, "x64");
@@ -128,7 +198,7 @@ fn a_job_goes_to_a_computer_with_room_which_takes_it_once_and_stops_it_when_it_e
     assert!(served.store.under("hwork:").is_empty());
     served.upkeep();
     let j = job(&served, again);
-    assert!(j["cloud"] == "cloudflare" && j["error"].is_null(), "{j}");
+    assert!(j["cloud"] == "cloudflare" && j["error"].is_null() && j["computer"].is_null(), "{j}");
 
     // Its only runner, whose computer takes it and does not run it three times (its VM ends at once each time): it
     // fails, saying why, rather than being placed there again for good.
@@ -255,6 +325,16 @@ fn a_job_waits_while_the_computers_are_off_or_busy_and_fails_when_none_could_run
         let j = job(&served, id);
         assert!(j["state"] == "failed" && j["error"].as_str().unwrap().contains(why), "{j}");
     }
+    // A job naming an Ubuntu its computers' image is not: it fails, saying so (a computer that does not say its image's
+    // is 24.04, as a superci-host from before it said so); one that says it, it goes there.
+    let j = job(&served, queued(&served, "superci/image=ubuntu26"));
+    assert!(j["state"] == "failed" && j["error"].as_str().unwrap().contains("no ubuntu26 image (only ubuntu24)"), "{j}");
+    let mut r = room(2);
+    r["images"] = json!(["ubuntu26"]);
+    hello(&served, &key, r, &[]);
+    hello(&served, &arm, room(0), &[]);
+    let j = job(&served, queued(&served, "superci/image=ubuntu26"));
+    assert_eq!(j["cloud"], "computers", "{j}");
 
     // Its room taken by another job as it was offered: it waits, as for any runner that is full.
     let served = with_order(&["computers"]);
@@ -448,6 +528,62 @@ fn jobs_placed_on_a_computer_take_its_cpus_and_memory_until_the_next_does_not_fi
         // (Its next ask says its room again: the two taken, and nothing for a third.)
         assert_eq!(hello(&served, &key, short_of.clone(), &[])["work"].as_array().map(Vec::len), Some(2), "{short_of}");
     }
+}
+
+/// A computer whose VMs give back the memory their jobs do not use (a Mac's, `grows`): a job whose last runs used less
+/// than it asks for is counted at what they used, half again and 2 GB, so more run at once; one whose runs never said,
+/// or on a computer whose VMs keep all they are given, at all it asks for.
+#[test]
+fn a_job_is_counted_at_what_its_last_runs_used_where_vms_give_memory_back() {
+    let served = with_order(&["computers"]);
+    let (key, _) = joined(&served, "arm64");
+    let grows = json!({ "jobs": 3, "cpus": 12, "memory_mb": 9000, "job_cpus": 4, "job_memory_mb": 16384, "job_disk_gb": 60, "grows": true });
+    hello(&served, &key, grows.clone(), &[]);
+    // (Its runs never said: all 16 GB, more than is free.)
+    let first = queued(&served, "superci/arch=arm64");
+    assert_eq!(job(&served, first)["error"], "waiting: computers has no computer with room for it now");
+    // Its last run's VM said it used 1000 MB at most: counted at 3548 MB, two at once in 9000 MB.
+    let j = job(&served, first);
+    let at = superci_core::history::prefix(j["repo"].as_str().unwrap(), j["workflow"].as_str().unwrap(), j["name"].as_str().unwrap());
+    {
+        let mut m = served.store.0.lock().unwrap();
+        m.insert(format!("{at}0000000000001-900"), json!({ "job_id": 900, "run_id": 1, "attempt": 1, "repo": j["repo"], "workflow": j["workflow"], "name": j["name"], "queued_ms": 0, "started_ms": 1, "ended_ms": 1 }).to_string());
+        m.insert("peak:900".into(), "1000".into());
+    }
+    served.upkeep();
+    let second = queued(&served, "superci/arch=arm64");
+    let third = queued(&served, "superci/arch=arm64");
+    assert!(job(&served, first)["cloud"] == "computers" && job(&served, second)["cloud"] == "computers", "{}", job(&served, first));
+    assert_eq!(job(&served, third)["error"], "waiting: computers has no computer with room for it now");
+    let counted: Vec<Value> = served.store.under("hwork:").into_iter().map(|(_, o)| o["counted_mb"].clone()).collect();
+    assert_eq!(counted, [json!(3548), json!(3548)]);
+    // (Taken by the computer, counted the same.)
+    assert_eq!(hello(&served, &key, grows.clone(), &[])["work"].as_array().map(Vec::len), Some(2));
+    // A computer whose VMs keep all they are given: the same job at all it asks for.
+    let served = with_order(&["computers"]);
+    let (key, _) = joined(&served, "arm64");
+    let mut whole = grows;
+    whole["grows"] = false.into();
+    hello(&served, &key, whole, &[]);
+    served.store.0.lock().unwrap().insert(format!("{at}0000000000001-900"), json!({ "job_id": 900, "run_id": 1, "attempt": 1, "repo": j["repo"], "workflow": j["workflow"], "name": j["name"], "queued_ms": 0, "started_ms": 1, "ended_ms": 1 }).to_string());
+    served.store.0.lock().unwrap().insert("peak:900".into(), "1000".into());
+    let id = queued(&served, "superci/arch=arm64");
+    assert_eq!(job(&served, id)["error"], "waiting: computers has no computer with room for it now");
+}
+
+/// A computer says the most memory each of its ended jobs used (its VM's init said): kept with that job, for its record;
+/// a peak of a job none of its own, or not a number, is left.
+#[test]
+fn a_computer_says_the_most_memory_each_job_used_and_it_is_kept_with_the_job() {
+    let served = with_order(&["computers"]);
+    let (key, _) = joined(&served, "x64");
+    hello(&served, &key, room(1), &[]);
+    let id = queued(&served, "superci");
+    let name = hello(&served, &key, room(1), &[])["work"][0]["name"].as_str().unwrap().to_string();
+    let (status, said) = ask(&served, "/hosts/hello", Some(&key), json!({ "room": room(1), "running": [], "peaks": { name.clone(): 3100, "superci-someone-elses": 900, "x": "much" } }));
+    assert_eq!(status, 200, "{said}");
+    let peaks: Vec<(String, Value)> = served.store.under("peak:");
+    assert_eq!(peaks, vec![(format!("peak:{id}"), json!(3100))]);
 }
 
 /// How long the control plane keeps what a computer has not taken yet: a code waiting to be approved ten minutes (and

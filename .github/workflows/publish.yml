@@ -324,6 +324,9 @@ jobs:
           [ "$(openssl ec -in "$k" -pubout -outform DER 2>/dev/null | tail -c 65 | od -An -tx1 | tr -d ' \n')" = "$carried" ] || { echo "HOST_SIGNING_KEY is not the key superci-host carries." >&2; exit 1; }
           grep -q "\"$carried\"" npm-host/bin/superci-host.js || { echo "@superci/host carries another key than superci-host." >&2; exit 1; }
           openssl dgst -sha256 -sign "$k" host/${{ matrix.file }} | base64 | tr -d '\n' > host/${{ matrix.file }}.sig
+          if [ -f host/SuperCI-mac.zip ]; then
+            openssl dgst -sha256 -sign "$k" host/SuperCI-mac.zip | base64 | tr -d '\n' > host/SuperCI-mac.zip.sig
+          fi
           rm "$k"
       - uses: actions/upload-artifact@v4
         with:
@@ -433,6 +436,9 @@ jobs:
           # (A release candidate, 0.22.0-rc.1: a pre-release, never GitHub's latest.)
           case "$RELEASE_VERSION" in *-*) set -- --prerelease ;; *) set -- ;; esac
           gh release view "$tag" > /dev/null 2>&1 || gh release create "$tag" --target "$GITHUB_SHA" --title "$RELEASE_VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$@"
+          # The route job's moving tag (`uses: supercorp-ai/superci/.github/workflows/route.yml@v0`), on each release, not a
+          # release candidate.
+          case "$RELEASE_VERSION" in *-*) ;; *) major="v${RELEASE_VERSION%%.*}"; git tag -f "$major" "$GITHUB_SHA" && git push -f origin "refs/tags/$major" ;; esac
       - uses: actions/download-artifact@v4
         with:
           pattern: host-*

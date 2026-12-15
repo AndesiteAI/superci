@@ -82,6 +82,17 @@ fn boot(kit: &Path, dir: &Path, root: &Path, net: Option<&Path>, given: &Given) 
     // (The measured run's values, for init: the kernel gives it what it does not know as its environment.)
     let measured: String = evidence().iter().chain(&[("SUPERCOV_CONTAINER".to_string(), "1".to_string())]).filter(|_| !evidence().is_empty())
         .map(|(k, v)| format!(" {k}={v}")).chain(given.env.iter().map(|e| format!(" {e}"))).collect();
+    // Supercov switches the mutant in the process running the code. Init is in the guest.
+    // Forward only that switch and its hit limit, and use the shared root for the result.
+    let mut measured = measured;
+    for key in ["SUPERCOV_ACTIVE_MUTANT", "SUPERCOV_MUTANT_HIT_LIMIT"] {
+        if let Ok(value) = std::env::var(key) {
+            assert!(!value.contains(char::is_whitespace));
+            measured.push_str(&format!(" {key}={value}"));
+        }
+    }
+    let results = std::env::var_os("SUPERCOV_STRONG_RESULTS");
+    if results.is_some() { measured.push_str(" SUPERCOV_STRONG_RESULTS=/.mutant"); }
     let mut ch = Command::new(kit.join("cloud-hypervisor"));
     ch.args(["--kernel", &kit.join("vmlinux").to_string_lossy()])
         .args(["--cmdline", &format!("console=ttyS0 quiet panic=-1 root=superci rootfstype=virtiofs rw init=/init{measured}")])
@@ -105,6 +116,17 @@ fn boot(kit: &Path, dir: &Path, root: &Path, net: Option<&Path>, given: &Given) 
     eprintln!("cloud-hypervisor ended {} after {:.2} s", ch.wait().unwrap(), t.elapsed().as_secs_f64());
     watch.join().unwrap();
     stop(virtiofsd);
+    if let Some(results) = results {
+        for suffix in [".reached", ".timeouts.jsonl"] {
+            let from = root.join(format!(".mutant{suffix}"));
+            if let Ok(bytes) = std::fs::read(&from) {
+                let mut to = results.clone();
+                to.push(suffix);
+                std::fs::OpenOptions::new().create(true).append(true).open(to).unwrap().write_all(&bytes).unwrap();
+                std::fs::remove_file(from).unwrap();
+            }
+        }
+    }
     carry_evidence(root);
     lines
 }
@@ -309,13 +331,18 @@ fn layer(entries: &[(&str, char, &[u8])]) -> Vec<u8> {
 fn layers(here: std::net::Ipv4Addr, served: Vec<(&'static str, Vec<u8>)>) -> SocketAddrV4 {
     let server = TcpListener::bind((IpAddr::V4(here), 0)).unwrap();
     let SocketAddr::V4(at) = server.local_addr().unwrap() else { unreachable!() };
+    // (`/cut-once…` is cut halfway the first time it is asked for, `/cut-always…` every time, `/cut-404…` cut and then
+    // not found: a connection that drops.)
+    let mut asked: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     std::thread::spawn(move || for mut c in server.incoming().flatten() {
         let mut line = String::new();
         let _ = BufReader::new(c.try_clone().unwrap()).read_line(&mut line);
         let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
         if path == "/closed" { continue }
-        let _ = match served.iter().find(|(p, _)| *p == path) {
-            Some((_, body)) => write!(c, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).and_then(|_| c.write_all(body)),
+        let n = { let n = asked.entry(path.clone()).or_default(); *n += 1; *n };
+        let cut = path.starts_with("/cut-always") || (n == 1 && (path.starts_with("/cut-once") || path.starts_with("/cut-404")));
+        let _ = match served.iter().find(|(p, _)| *p == path).filter(|_| !(n > 1 && path.starts_with("/cut-404"))) {
+            Some((_, body)) => write!(c, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).and_then(|_| c.write_all(if cut { &body[..body.len() / 2] } else { body })),
             None => c.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"),
         };
     });
@@ -332,7 +359,7 @@ fn debugfs(disk: &Path, command: &str) -> String {
 fn names(disk: &Path, folder: &str) -> Vec<String> {
     let mut names: Vec<String> = debugfs(disk, &format!("ls -p {folder}")).lines().filter_map(|l| {
         let f: Vec<&str> = l.split('/').collect();
-        (f.len() > 5 && f[5] != "." && f[5] != "..").then(|| format!("{}{}", f[5], if f[2].trim_start_matches('0').starts_with("40") { "/" } else { "" }))
+        (f.len() > 5 && f[5] != "." && f[5] != "..").then(|| format!("{}{}", f[5], if u32::from_str_radix(f[2], 8).is_ok_and(|mode| mode & libc::S_IFMT == libc::S_IFDIR) { "/" } else { "" }))
     }).collect();
     names.sort();
     names
@@ -345,6 +372,7 @@ fn image_layers(tool: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("/1.tar.gz", layer(&[
             ("etc/", 'd', b""), ("etc/passwd", 'f', b"root:x:0:0:root:/root:/bin/sh\n"), ("etc/group", 'f', b"root:x:0:\n"),
+            ("etc/pam.d/runuser", 'f', b"session required pam_unix.so\n"),
             ("etc/shadow", 'f', b"root:*:19000:0:99999:7:::\n"), ("etc/sudoers.d/", 'd', b""), ("sbin/", 'd', b""), ("sbin/tool", 'x', tool),
             ("a/", 'd', b""), ("a/keep", 'f', b"keep"), ("a/gone", 'f', b"gone"), ("a/sub/", 'd', b""), ("a/sub/x", 'f', b"x"),
             ("o/", 'd', b""), ("o/old", 'f', b"old"), ("f", 'f', b"a file"), ("g/", 'd', b""), ("g/x", 'f', b"x"),
@@ -389,7 +417,7 @@ fn an_images_disk_is_made_from_its_layers_and_a_job_runs_on_it() {
     let network = Network::new(&dir, Settings { config: image_config(at).into_bytes(), resolvers: vec![], own: vec![here], allow: vec![at], forward: vec![] });
     let lines = network.boot_given(&kit, &dir, &root, &Given { disks: vec![(image.clone(), true), (own.clone(), true)], env: vec![] });
     network.stack.stop();
-    for s in ["layer 3 of 3 unpacked", "build: /dev/vda made, 25 files", "root: /dev/vda under /dev/vdb", "running /sbin/tool", "ended: exit status: 0", "power off"] {
+    for s in ["layer 3 of 3 unpacked", "build: /dev/vda made, 26 files", "root: /dev/vda under /dev/vdb", "running /sbin/tool", "ended: exit status: 0", "power off"] {
         assert!(said(&lines, s), "{s}: {lines:#?}");
     }
 
@@ -407,8 +435,29 @@ fn an_images_disk_is_made_from_its_layers_and_a_job_runs_on_it() {
     assert!(debugfs(&image, "cat /etc/shadow").ends_with("runner:*:19000:0:99999:7:::\n"));
     assert_eq!(debugfs(&image, "cat /etc/sudoers.d/runner"), "runner ALL=(ALL) NOPASSWD:ALL\n");
     // The job's own disk: what it wrote (a system's own files, made as the job started), and Docker's folder.
-    assert_eq!(names(&own, "/"), ["data/", "docker/", "lost+found/", "work/"]);
+    assert_eq!(names(&own, "/"), ["data/", "docker/", "lost+found/", "tmp/", "work/", "workspace/"]);
+    let stat = debugfs(&own, "stat /tmp");
+    let mode = stat.split_once("Mode:").and_then(|(_, rest)| rest.split_whitespace().next());
+    assert_eq!(mode.map(|s| s.trim_start_matches('0')), Some("1777"), "{stat}");
+    assert_eq!(debugfs(&own, "cat /data/etc/pam.d/runuser"), "session required pam_unix.so\n\nsession optional pam_env.so\n");
     assert!(names(&own, "/data/etc").contains(&"resolv.conf".to_string()));
+}
+
+/// Minimal and custom images keep their own layout, including an executable in an existing workspace.
+#[test]
+fn jobs_run_in_images_without_pam_and_with_custom_runner_homes() {
+    let Some(tool) = mke2fs() else { return };
+    let tool = std::fs::read(tool).unwrap();
+    for (name, path) in [("no-home", "sbin/tool"), ("home-file", "home/runner"), ("existing-workspace", "home/runner/work/tool")] {
+        let served = vec![("/1.tar.gz", layer(&[(path, 'x', &tool)]))];
+        let Some((lines, _)) = make(name, served, |at| {
+            let mut c = build(at, &["/1.tar.gz"]);
+            c["root"] = serde_json::json!({ "base": "/dev/vda", "own": "/dev/vdb" });
+            c["run"] = serde_json::json!([format!("/{path}"), "-V"]);
+            c
+        }, vec![]) else { return };
+        assert!(said(&lines, "ended: exit status: 0"), "{name}: {lines:#?}");
+    }
 }
 
 /// A VM making a disk from `layers` (served as `/1.tar.gz`, … in order, or at the paths `urls` say), or doing what
@@ -429,6 +478,75 @@ fn make(name: &str, served: Vec<(&'static str, Vec<u8>)>, config: impl Fn(Socket
 
 fn build(at: SocketAddrV4, paths: &[&str]) -> serde_json::Value {
     serde_json::json!({ "build": { "disk": "/dev/vda", "layers": paths.iter().map(|p| serde_json::json!({ "url": format!("http://{at}{p}") })).collect::<Vec<_>>() } })
+}
+
+/// A small image with an apt stand-in, so the builder's chroot, resolver, and package arguments are checked.
+#[test]
+fn the_builder_installs_packages_with_the_images_apt_and_puts_its_resolver_back() {
+    if kit().is_none() || mke2fs().is_none() { return }
+    let mut files = std::collections::BTreeMap::new();
+    for program in ["sh", "mktemp", "mv", "rm", "chmod", "mkdir"] {
+        let path = format!("/bin/{program}");
+        files.insert(format!("bin/{program}"), std::fs::read(&path).unwrap());
+        let libraries = Command::new("ldd").arg(&path).output().unwrap();
+        for lib in String::from_utf8_lossy(&libraries.stdout).split_whitespace().filter(|w| w.starts_with('/')) {
+            files.insert(lib.trim_start_matches('/').to_string(), std::fs::read(lib).unwrap());
+        }
+    }
+    let apt = br#"#!/bin/sh
+IFS= read -r dns < /etc/resolv.conf
+[ "$dns" = 'nameserver 10.0.2.2' ] || exit 6
+case "$*" in
+    *"update -qq") exit 0 ;;
+    *"libicu78") echo installed > /installed ;;
+    *) exit 7 ;;
+esac
+"#;
+    let mut entries: Vec<(&str, char, &[u8])> = files.iter().map(|(name, bytes)| (name.as_str(), 'x', bytes.as_slice())).collect();
+    entries.extend([("bin/apt-get", 'x', apt.as_slice()), ("etc/resolv.conf", 'f', b"original resolver\n".as_slice()), ("tmp/", 'd', b"".as_slice())]);
+    let image = layer(&entries);
+    let build_with = |name, bytes, package: &str, env| make(name, vec![("/1.tar.gz", bytes)], |at| {
+        let mut config = build(at, &["/1.tar.gz"]);
+        config["build"]["packages"] = serde_json::json!([package]);
+        config
+    }, env).unwrap();
+
+    let (lines, disk) = build_with("apt-ok", image.clone(), "libicu78", vec!["SUPERCI_INIT_FAULTS=1".into()]);
+    assert!(said(&lines, "build: /dev/vda made"), "{lines:#?}");
+    assert_eq!(debugfs(&disk, "cat /installed"), "installed\n");
+    assert_eq!(debugfs(&disk, "cat /etc/resolv.conf"), "original resolver\n");
+    // The last two recorded steps bind-mount and release /dev for the package install.
+    let steps: Vec<String> = mended(&lines).lines().filter_map(|l| l.split_once("superci-init step ").map(|(_, step)| step.to_string())).collect();
+    let [.., bind, unmount] = steps.as_slice() else { panic!("{lines:#?}") };
+    for (name, step, expected) in [
+        ("apt-bind", bind, "/dev not mounted at /image/dev"),
+        ("apt-unmount", unmount, "the image's /dev was not unmounted"),
+    ] {
+        let (lines, _) = build_with(name, image.clone(), "libicu78", vec![format!("SUPERCI_INIT_FAULT={step}")]);
+        assert!(said(&lines, expected), "{lines:#?}");
+    }
+
+    let (lines, disk) = build_with("apt-fails", image, "other", vec![]);
+    assert!(said(&lines, "apt: exit status: 7"), "{lines:#?}");
+    assert_eq!(debugfs(&disk, "cat /etc/resolv.conf"), "original resolver\n");
+
+    let (lines, _) = build_with("apt-no-shell", layer(&[]), "libicu78", vec![]);
+    assert!(said(&lines, "apt: No such file or directory"), "{lines:#?}");
+}
+
+/// A layer whose connection drops (as a job VM's network can under load) is asked for again and read on from where it
+/// was; one that keeps dropping, or is gone when asked again, is said.
+#[test]
+fn a_layer_whose_connection_drops_is_asked_for_again() {
+    let body = layer(&[("etc/hostname", 'f', b"asked again\n")]);
+    let served = || vec![("/cut-once.tar.gz", body.clone()), ("/cut-always.tar.gz", body.clone()), ("/cut-404.tar.gz", body.clone())];
+    let Some((lines, image)) = make("cut-once", served(), |at| build(at, &["/cut-once.tar.gz"]), vec![]) else { return };
+    assert!(said(&lines, "/cut-once.tar.gz: it ended short: asked again, from byte") && said(&lines, "build: /dev/vda made, 1 files"), "{lines:#?}");
+    assert_eq!(debugfs(&image, "cat /etc/hostname"), "asked again\n");
+    for (path, says) in [("/cut-always.tar.gz", "it ended short (asked 4 times)"), ("/cut-404.tar.gz", "/cut-404.tar.gz: HTTP/1.1 404 Not Found")] {
+        let (lines, _) = make(&path[1..9], served(), |at| build(at, &[path]), vec![]).unwrap();
+        assert!(said(&lines, says) && !said(&lines, "build: /dev/vda made"), "{path}: {lines:#?}");
+    }
 }
 
 #[test]
