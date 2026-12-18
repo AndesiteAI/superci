@@ -275,7 +275,7 @@ impl Config {
     pub fn gitlabs(&self) -> impl Iterator<Item = &GitLab> { self.gitlab.iter().chain(self.more_gitlabs.iter()) }
 }
 
-/// What a sweep read once (see `Cache::sweeping`).
+/// What a sweep, or one request, read once (see `Cache::sweeping` and `Cache::live`).
 struct Sweeping { jobs: Vec<(String, Job)>, spend: Option<Spent> }
 
 /// What machines cost this month and today, by place (see `place_of`), and by queue.
@@ -307,9 +307,11 @@ pub struct Cache {
     /// it. Each waiting job it tries again is placed against these, not against every job and day read again: with
     /// hundreds waiting that was hundreds of thousands of reads, and a sweep that ran past its time (see `sweep`).
     sweeping: RefCell<Option<Sweeping>>,
-    /// Within one request (a webhook, a command): the live jobs as first read, with each job it has written since. A
-    /// launch weighs them several times (its place, limits, quotas, spot endings): each was a read of every live job.
-    live: RefCell<Option<Vec<(String, Job)>>>,
+    /// Within one request (a webhook, a command): the live jobs as first read, and when (ms), with each job it has
+    /// written since, and the spend as it read it. A launch weighs them several times (its place, limits, quotas, spot
+    /// endings): each was a read of every live job. Read again once `REQUEST_READ_MS` old: the launches left for after
+    /// the answer run one after another in the same request, each waiting on its cloud.
+    live: RefCell<Option<(u64, Sweeping)>>,
     /// Runners' links known to be a job's (`rjob:<token>`), until when; and a count for posts of lines in one
     /// millisecond (see `ControlPlane::lines_in`).
     runner_links: RefCell<HashMap<String, u64>>,
@@ -691,6 +693,9 @@ const RUN_LINES_BYTES: usize = 1_500_000;
 /// How long a job stays among the live ones once nothing more is done for it (machines counted against an account's
 /// limits a little longer than they run).
 const LIVE_AFTER_MS: u64 = 30 * 60_000;
+/// How long one request's read of the live jobs and the spend stands for what it weighs next (see `Cache::live`):
+/// what another request writes meanwhile is seen by then.
+const REQUEST_READ_MS: u64 = 2_000;
 /// How long a runner's name is kept with its job: past the longest job.
 const RUNNER_KEPT_MS: u64 = MAX_JOB_MINUTES as u64 * 60_000 + 86_400_000;
 /// Where it is said that the jobs' indexes are complete.
@@ -4338,8 +4343,8 @@ impl<'a> ControlPlane<'a> {
 
     async fn live_jobs(&self) -> Result<Vec<(String, Job)>> {
         if let Some(s) = self.cache.sweeping.borrow().as_ref() { return Ok(s.jobs.clone()) }
-        if let Some(live) = self.cache.live.borrow().as_ref() { return Ok(live.clone()) }
         let now = self.clock.now_ms();
+        if let Some(live) = self.live_read(now) { return Ok(live.jobs.clone()) }
         let live: Vec<(String, Job)> = if !self.indexed().await {
             self.store.list("job:").await?.into_iter().filter_map(|(k, v)| Some((k, serde_json::from_str::<Job>(&v).ok()?))).filter(|(_, j)| needs_care(j, now)).collect()
         } else {
@@ -4347,8 +4352,13 @@ impl<'a> ControlPlane<'a> {
             let keys: Vec<String> = self.store.list("live:").await?.into_iter().map(|(k, _)| format!("job:{}", &k["live:".len()..])).collect();
             keys.iter().cloned().zip(self.store.get_many(&keys).await?).filter_map(|(k, v)| Some((k, serde_json::from_str::<Job>(&v?).ok()?))).collect()
         };
-        *self.cache.live.borrow_mut() = Some(live.clone());
+        *self.cache.live.borrow_mut() = Some((now, Sweeping { jobs: live.clone(), spend: None }));
         Ok(live)
+    }
+
+    /// What this request read once (see `Cache::live`), while it still stands at `now`.
+    fn live_read(&self, now: u64) -> Option<std::cell::Ref<'_, Sweeping>> {
+        std::cell::Ref::filter_map(self.cache.live.borrow(), |l| l.as_ref().filter(|(at, _)| now.saturating_sub(*at) < REQUEST_READ_MS).map(|(_, s)| s)).ok()
     }
 
     /// The newest `n` jobs, the newest first.
@@ -4447,11 +4457,13 @@ impl<'a> ControlPlane<'a> {
     async fn spend(&self) -> Result<Spent> {
         if let Some(spend) = self.cache.sweeping.borrow().as_ref().and_then(|s| s.spend.clone()) { return Ok(spend) }
         let now = self.clock.now_ms();
+        if let Some(spend) = self.live_read(now).and_then(|l| l.spend.clone()) { return Ok(spend) }
         let (_, spend, queues) = self.hours((now - month_start_ms(now)) / 86_400_000).await?;
         let ((month, today), (queue_month, queue_today)) = (month_and_day(now, spend), month_and_day(now, queues));
         let spend = Spent { month, today, queue_month, queue_today };
-        // (A sweep reads it once: what its jobs add meanwhile is counted from the next.)
+        // (A sweep, or a request, reads it once: what its jobs add meanwhile is counted from the next.)
         if let Some(s) = self.cache.sweeping.borrow_mut().as_mut() { s.spend = Some(spend.clone()) }
+        else if let Some((_, l)) = self.cache.live.borrow_mut().as_mut() { l.spend = Some(spend.clone()) }
         Ok(spend)
     }
 
@@ -4513,8 +4525,8 @@ impl<'a> ControlPlane<'a> {
     async fn indexes(&self, key: &str, j: &Job, new: bool, add: Option<Hour>) -> Result<()> {
         let now = self.clock.now_ms();
         // (This request weighs what it has written as it now is: see `Cache::live`.)
-        if let Some(live) = self.cache.live.borrow_mut().as_mut() {
-            match live.iter_mut().find(|(k, _)| k == key) { Some((_, kept)) => *kept = j.clone(), None => live.push((key.to_string(), j.clone())) }
+        if let Some((_, live)) = self.cache.live.borrow_mut().as_mut() {
+            match live.jobs.iter_mut().find(|(k, _)| k == key) { Some((_, kept)) => *kept = j.clone(), None => live.jobs.push((key.to_string(), j.clone())) }
         }
         let id = key.trim_start_matches("job:");
         if needs_care(j, now) { self.store.put(&format!("live:{id}"), String::new()).await? }

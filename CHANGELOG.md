@@ -2,6 +2,9 @@
 
 What changed in each version of SuperCI. The dashboard shows the entries your control plane does not have yet.
 
+## Unreleased
+- A request's read of the live jobs stands for two seconds, and the month's spend is read with it once. A job's launch after the webhook's answer, waiting on its cloud, could weigh limits, quotas and spot endings against jobs read many seconds before: what another request wrote meanwhile is seen by then. The spend, read again for each launch, is read once while that read stands.
+
 ## 0.25.3 — 2026-12-17
 - On a computer, a big layer's download says how far it is: the Mac app's menu read "layer 1 of 22 (4356 MB)" for the whole of a 4 GB download. It now goes on to "layer 1 of 22, 1280 of 4356 MB".
 - A layer a computer was downloading when its host restarted (an update, or changed settings) is no longer spoiled: the download the old host left running went on writing to the same file as the new one, and the layer failed its digest check ("came as sha256:…"), so no x64 jobs until the next restart. One download writes a layer at a time; the other waits and takes it.

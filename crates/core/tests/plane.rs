@@ -2110,6 +2110,37 @@ fn a_jobs_event_reads_the_live_jobs_once() {
     assert_eq!(lists.get(), 2);
 }
 
+/// A request's read of the live jobs stands two seconds: one whose store answers slowly reads them again for what it
+/// weighs after that, and so sees what another request wrote meanwhile.
+#[test]
+fn a_requests_read_of_the_live_jobs_stands_two_seconds() {
+    let (store, clouds, wakes, cache, own) = (Mem::default(), FakeClouds::default(), Wakes::default(), Cache::default(), OwnContainers::default());
+    let clock = std::rc::Rc::new(MovingClock(std::cell::Cell::new(1_790_000_000_000)));
+    let mut config = Config::new(PLANE_ID.into());
+    config.app = Some(app());
+    config.containers = true;
+    config.routing.order = vec![Pool { regions: vec![], off: false, cloud: "cloudflare".into(), max_jobs: Some(30), monthly_usd: None, free: None }];
+    let plane = ControlPlane { store: &store, http: &clouds, clock: &*clock, timer: &wakes, config: &config, cache: &cache, containers: Some(&own) };
+    for id in 1..=20 { block_on(plane.handle(job_event("queued", id, "acme/app", None))); }
+    // (Its indexes made, as a sweep makes them.)
+    block_on(plane.alarm()).unwrap();
+    // Each store operation takes `step` ms.
+    let (lists, step) = (std::rc::Rc::new(std::cell::Cell::new(0usize)), std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let (counted, stepped, moved) = (lists.clone(), step.clone(), clock.clone());
+    store.meddling(move |op, k, _| {
+        moved.0.set(moved.0.get() + stepped.get());
+        if op == "list" && k == "live:" { counted.set(counted.get() + 1) }
+    });
+    block_on(plane.handle(job_event("queued", 21, "acme/app", None)));
+    assert_eq!((lists.get(), job(&store, 21)["state"].as_str()), (1, Some("launched")), "a quick store: read once");
+    // A second a store operation: the read is two seconds old before the launch weighs the jobs again.
+    lists.set(0);
+    step.set(1_000);
+    block_on(plane.handle(job_event("queued", 22, "acme/app", None)));
+    assert!(lists.get() > 1, "a slow store: the live jobs read {} times, a read two seconds old stood", lists.get());
+    assert_eq!(job(&store, 22)["state"], "launched");
+}
+
 #[test]
 fn limits_make_jobs_wait_or_move_down_the_order() {
     let (store, clouds, wakes, cache, own) = (Mem::default(), FakeClouds::default(), Wakes::default(), Cache::default(), OwnContainers::default());
@@ -11320,6 +11351,7 @@ fn every_test_here_holds_with_each_call_and_store_operation_failing() {
         jobs_a_gap_in_the_sweeps_left_out_of_the_run_index_are_put_in_it,
         a_sweep_reads_the_jobs_once_however_many_wait_and_starts_only_what_there_is_room_for,
         a_jobs_event_reads_the_live_jobs_once,
+        a_requests_read_of_the_live_jobs_stands_two_seconds,
         every_job_that_ends_leaves_a_record_of_where_its_time_went
     ];
     // (Each test of this file is in it but those that already step through every point of a flow themselves.)
