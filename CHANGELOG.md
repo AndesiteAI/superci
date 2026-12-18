@@ -2,6 +2,9 @@
 
 What changed in each version of SuperCI. The dashboard shows the entries your control plane does not have yet.
 
+## Unreleased
+- An AWS control plane's record of a day's usage stays a few KB, however many jobs the day has. It kept every job's wait for a machine, one number a job, so it grew all day (116 KB by midday on a busy day), and each change of a job's cost rewrites it whole: about 9 rewrites a second took the 1,000 write units a second DynamoDB gives one item, writes were throttled, and so, it seems, were reads of the jobs DynamoDB keeps on the same partition. At 400 KB, DynamoDB would have refused the record. It now keeps how many jobs waited about so long, in steps of 10%, and the fastest and slowest wait: the median wait a dashboard and `superci status` show is within 5% of the exact one, and the fastest and slowest are exact. A day's record written before is rewritten this way when a job's cost next changes it.
+
 ## 0.25.3 — 2026-12-17
 - On a computer, a big layer's download says how far it is: the Mac app's menu read "layer 1 of 22 (4356 MB)" for the whole of a 4 GB download. It now goes on to "layer 1 of 22, 1280 of 4356 MB".
 - A layer a computer was downloading when its host restarted (an update, or changed settings) is no longer spoiled: the download the old host left running went on writing to the same file as the new one, and the layer failed its digest check ("came as sha256:…"), so no x64 jobs until the next restart. One download writes a layer at a time; the other waits and takes it.
